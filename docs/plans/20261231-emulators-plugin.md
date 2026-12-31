@@ -186,7 +186,7 @@
 - [x] ➕ the sandbox test runs its connector without `NODE_V8_COVERAGE`: under `npm run coverage` Node wrote its reports outside the allowed folders and the test failed
 
 ### Task 13: [Final] Update documentation
-- [ ] write `README.md`: what it does, the four tools, setup with a token of the gateway and `lease.maxPerRequester`, what an agent token allows and why agents never see it, the time limit and what it does not stop, the live test, release steps (version, commit)
+- [x] write `README.md`: what it does, the four tools, setup with a token of the gateway and `lease.maxPerRequester`, what an agent token allows and why agents never see it, the time limit and what it does not stop, the live test, release steps (version, commit)
 
 ## Technical Details
 
