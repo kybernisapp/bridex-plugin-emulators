@@ -332,8 +332,8 @@ describe("what goes to the gateway and the agent", () => {
 
   test("the descriptions tell the agent how to work", async (t) => {
     const { tools } = await setup(t);
-    assert.deepEqual([...tools.keys()], ["emulator_open", "emulator_close"]);
+    assert.deepEqual([...tools.keys()], ["emulator_open", "emulator_close", "emulator_status", "emulator_rotate"]);
     const { description } = tools.get("emulator_open");
-    for (const part of [/one script/, /one such command at a time/, /--close/, /installed apps/, /do not write it into files/, /60 minutes in all/, /emulator_close/]) assert.match(description, part);
+    for (const part of [/one script/, /one such command at a time/, /--close/, /installed apps/, /do not write it into files/, /60 minutes in all/, /emulator_rotate/, /emulator_close/]) assert.match(description, part);
   });
 });

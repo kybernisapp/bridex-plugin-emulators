@@ -202,6 +202,8 @@ export function createPool({ ctx, gateway, clock = systemClock, shutdown }) {
       lease: null,
       /** ms; the end of the lease whatever is renewed */
       until: null,
+      /** ms; when the lease ends unless it is renewed, as the gateway said last */
+      idleUntil: null,
       /** true once the agent has a key, so its command may be running */
       inUse: false,
       /** calls of the agent that wait for the outcome now */
@@ -502,9 +504,11 @@ export function createPool({ ctx, gateway, clock = systemClock, shutdown }) {
 
   /** Learn when the time with this emulator is over; the gateway has the time of the grant. */
   async function learnUntil(hold, signal) {
-    const until = Date.parse((await gateway.lease(hold.lease, { signal })).createdAt) + LIFE_MS;
-    if (Number.isNaN(until)) throw new GatewayError(200, "BAD_ANSWER");
-    hold.until = until;
+    const { createdAt, expiresAt } = await gateway.lease(hold.lease, { signal });
+    const until = Date.parse(createdAt) + LIFE_MS;
+    const idleUntil = Date.parse(expiresAt);
+    if (Number.isNaN(until) || Number.isNaN(idleUntil)) throw new GatewayError(200, "BAD_ANSWER");
+    Object.assign(hold, { until, idleUntil });
   }
 
   /** Why the agent has the emulator no more, or null while it has it. At the time limit it is taken back here. */
@@ -565,6 +569,27 @@ export function createPool({ ctx, gateway, clock = systemClock, shutdown }) {
       return giveUp(hold, e);
     }
   }
+
+  /**
+   * What the agent has now, after a look at the gateway; changes nothing there
+   * but takes an emulator back whose time is over.
+   * @returns {Promise<{ state: "none" | "ended" | "searching" | "waiting" | "held", hold?: object }>}
+   */
+  const look = (call, signal) =>
+    locked(keyOf(call), signal, async () => {
+      const hold = holds.get(keyOf(call));
+      if (!hold) return { state: "none" };
+      // after a restart the lease of an emulator in use must be found first
+      if (!hold.lease) return { state: hold.granting ? "waiting" : "searching", hold };
+      const end = await orAborted(endOf(hold), signal).catch((e) => {
+        if (e.code === "ABORTED") throw e;
+        throw new Error(`${e.message} So it is not known whether you still have your Android ${hold.android} emulator. Try again in a minute.`);
+      });
+      if (!end) return { state: "held", hold };
+      // the lease may have been noticed as gone in the meantime
+      if (isCurrent(hold)) lapsed(hold, end);
+      return { state: "ended", hold };
+    });
 
   /** Nobody can use an emulator without a key: back with it. When that fails too, the next call tries again. */
   async function giveUp(hold, { code, message }) {
@@ -650,5 +675,43 @@ export function createPool({ ctx, gateway, clock = systemClock, shutdown }) {
           return orAborted(hold.closed.promise, signal);
         }),
       ),
+
+    /** @returns {Promise<{ state: string, android?: string, waiting?: ReturnType<typeof standing>, idleMs?: number, leftMs?: number, until?: string }>} */
+    status: (call) =>
+      limited(async (signal) => {
+        const { state, hold } = await look(call, signal);
+        if (state === "none") return { state };
+        const { android } = hold;
+        if (state === "waiting") return { state, android, waiting: standing(hold) };
+        if (state !== "held") return { state, android };
+        const now = clock.now();
+        return { state, android, idleMs: Math.min(hold.idleUntil, hold.until) - now, leftMs: hold.until - now, until: new Date(hold.until).toISOString() };
+      }),
+
+    /**
+     * Turn the screen by a quarter. The key of the agent may not do that. The
+     * lock is not held meanwhile: emulator_close need not wait for it.
+     * @returns {Promise<{ state: string, android?: string }>} turned when the state is "held"
+     */
+    rotate: (call) =>
+      limited(async (signal) => {
+        const { state, hold } = await look(call, signal);
+        if (state !== "held") return { state, android: hold?.android };
+        let result;
+        try {
+          result = await gateway.exec(hold.lease, { tool: "adb", args: ["emu", "rotate"] }, { signal });
+        } catch (e) {
+          if (e.code === "ABORTED") throw e;
+          if (["EXEC_LEASE_ENDED", "UNKNOWN_LEASE"].includes(e.code)) throw new Error(`${e.message} Call emulator_open to get a new one.`);
+          // refused before it began, unlike a connection or a stream that broke off
+          const refused = e.status >= 400 && e.code !== "BAD_ANSWER";
+          if (!refused) throw new Error(`${e.message} The screen may have turned or not: look at a screenshot before you try again.`);
+          throw new Error(`${e.message} The screen was not turned.${isPassing(e) ? " Try again in a minute." : ""}`);
+        }
+        if (result.exitCode !== 0) throw new Error(`The screen was not turned: the command ended with exit code ${result.exitCode}.`);
+        // adb succeeds whatever the console of the emulator answers
+        if (/^KO\b/m.test(result.stdout)) throw new Error("The screen was not turned: the emulator refused the command.");
+        return { state, android: hold.android };
+      }),
   };
 }

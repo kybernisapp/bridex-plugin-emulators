@@ -131,11 +131,11 @@
 - [x] run targeted tests - must pass before task 6
 
 ### Task 6: emulator_status and emulator_rotate
-- [ ] add `emulator_status`: the agent's own emulator with the minutes left, or its place in the queue, or neither
-- [ ] add `emulator_rotate`: `adb emu rotate` through exec with the plugin's token on the agent's own lease, a quarter turn per call, with the hint that an app may lock its orientation
-- [ ] write tests for both, with and without an emulator
-- [ ] write tests for a refused exec, a stream that ends without an exit event, a non-zero exit code
-- [ ] run targeted tests - must pass before task 7
+- [x] add `emulator_status`: the agent's own emulator with the minutes left, or its place in the queue, or neither
+- [x] add `emulator_rotate`: `adb emu rotate` through exec with the plugin's token on the agent's own lease, a quarter turn per call, with the hint that an app may lock its orientation
+- [x] write tests for both, with and without an emulator
+- [x] write tests for a refused exec, a stream that ends without an exit event, a non-zero exit code
+- [x] run targeted tests - must pass before task 7
 
 ### Task 7: Connector, the tunnel
 - [ ] make `connect.mjs` (no imports but `node:`) export `createTunnel`, `ensureAdb` and `runSession` with the clock, intervals, pins and folders as parameters, so tests need no real minutes; `main()` runs only when the file itself is started, also through a link

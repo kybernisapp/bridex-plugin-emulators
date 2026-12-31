@@ -11,6 +11,7 @@ The answer has a shell command. It connects this computer to your emulator and r
 - Copy the command exactly, on one line. It holds a key to this one emulator: do not write it into files, commits, messages or logs, and do not give it to anyone.
 - Run one such command at a time on an emulator. The next one may use the same line again.
 - Between commands the installed apps, their data and state and the files on the device stay. The connection does not: "adb forward", "adb reverse" and a running "adb logcat" end with the command.
+- "adb emu rotate" does not work there: call emulator_rotate between two commands to turn the screen.
 - The exit code is that of your command; 75 means that the emulator was not reached or was lost.
 - Limits: start the first command within 10 minutes; after each command the emulator waits 10 minutes for the next one; 60 minutes in all. After that it goes back to the pool with everything on it.
 - For a check in a background job, or your last one, put --close before the last "--" ("... --close -- bash check.sh"): the emulator goes back as soon as the command ends.
@@ -20,6 +21,10 @@ When no emulator is free, this call waits up to 2 minutes and then tells you you
 You have one emulator at a time. Calling this again gives a new command for the same emulator and 10 more minutes, or a new, empty emulator when the old one is gone. When you are done, call emulator_close: other agents wait for it.`;
 
 const CLOSE = `Give your Android emulator back to the shared pool, or withdraw your request when you still wait for one. Call it as soon as your check is done, unless the last command had --close. Everything on the emulator is deleted, and a command that still runs on it is cut off. It closes only your own emulator.`;
+
+const STATUS = `See whether you have an Android emulator from the shared pool: how many minutes are left, or your place in the queue. It changes nothing and shows only your own emulator. Do not call it again and again to wait for an emulator: you will be woken. To get the shell command, call emulator_open.`;
+
+const ROTATE = `Turn the screen of your Android emulator by a quarter turn; four calls bring it back. The turn stays between commands. An app may lock its orientation and then does not turn, so look at a screenshot afterwards. It does not extend your time with the emulator.`;
 
 const CLOSED = {
   nothing: "You have no emulator and wait for none: there was nothing to close.",
@@ -57,6 +62,27 @@ function queued({ android, waiting: { place, orLater, preparing } }) {
 Your request is kept. End your run, you will be woken: when the emulator is ready, or when there will be none. Then call emulator_open to get the command. Do not wait or ask again until then. If you no longer need it, call emulator_close.`;
 }
 
+const ENDED = "Your emulator has gone back to the pool, with everything on it.";
+const searching = ({ android }) => `The plugin was restarted and is looking for your Android ${android} emulator. Try again in a minute.`;
+
+function status(answer) {
+  const { state, android, idleMs, leftMs, until } = answer;
+  if (state === "none") return "You have no emulator and wait for none. Call emulator_open to get one.";
+  if (state === "ended") return `${ENDED} Call emulator_open to get a new one.`;
+  if (state === "searching") return searching(answer);
+  if (state === "waiting") return queued(answer);
+  return `You have an Android ${android} emulator. It goes back to the pool in ${minutes(idleMs)}, unless a command runs on it or you start one before; in ${minutes(leftMs)} at the latest (${until}). Call emulator_open to get the command again, emulator_close when you are done.`;
+}
+
+function rotated(answer) {
+  const { state, android } = answer;
+  if (state === "held") return "The screen was turned by a quarter turn. An app may lock its orientation and then stays as it was: look at a screenshot.";
+  if (state === "none") throw new Error("You have no emulator to turn. Call emulator_open first.");
+  if (state === "ended") throw new Error(`${ENDED} Call emulator_open to get a new one.`);
+  if (state === "searching") throw new Error(searching(answer));
+  throw new Error(`Your Android ${android} emulator is not ready yet, so there is nothing to turn. Call emulator_status to see your place in the queue.`);
+}
+
 /**
  * @param {object} ctx the plugin context of Bridex
  * @param {object} options
@@ -83,5 +109,19 @@ export function registerTools(ctx, { pool, connector }) {
     description: CLOSE,
     schema: {},
     handler: async (_, call) => text(CLOSED[await pool.close(call)]),
+  });
+
+  ctx.registerTool({
+    name: "emulator_status",
+    description: STATUS,
+    schema: {},
+    handler: async (_, call) => text(status(await pool.status(call))),
+  });
+
+  ctx.registerTool({
+    name: "emulator_rotate",
+    description: ROTATE,
+    schema: {},
+    handler: async (_, call) => text(rotated(await pool.rotate(call))),
   });
 }

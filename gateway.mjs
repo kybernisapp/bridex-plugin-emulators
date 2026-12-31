@@ -252,8 +252,8 @@ export function createGateway({ url, token, callMs = CALL_MS, execMs = EXEC_MS }
     },
 
     /** Run a tool against the lease's emulator on the pool's side. */
-    async exec(id, { tool, args }) {
-      return call("POST", leasePath(id, "/exec"), { body: { tool, args }, limitMs: execMs, read: readExec });
+    async exec(id, { tool, args }, { signal } = {}) {
+      return call("POST", leasePath(id, "/exec"), { body: { tool, args }, limitMs: execMs, signal, read: readExec });
     },
 
     /** Who the token is: `{ principal, name, role, via }`. */
