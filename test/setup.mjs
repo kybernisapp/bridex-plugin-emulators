@@ -9,14 +9,15 @@ import { createClock, createFakeCtx, createFakeGateway, createGuard, createInsta
 export const MINUTE = 60_000;
 const COMMIT = "0123456789abcdef0123456789abcdef01234567";
 
-export async function setup(t, options = {}) {
+export async function setup(t, { clock = createClock(), ...options } = {}) {
   const guard = createGuard(t);
-  const clock = createClock();
   const gateway = await createFakeGateway({ guard, clock, ...options });
-  const dir = mkdtempSync(join(tmpdir(), "emulators-"));
-  guard.cleanup(() => rmSync(dir, { recursive: true, force: true }));
-  writeFileSync(join(dir, "connect.mjs"), "// the connector\n");
-  writeFileSync(join(dir, ".bridex-install.yaml"), `commit: ${COMMIT}\nrepo: https://github.com/example/plugin\n`);
+  const dir = options.dir ?? mkdtempSync(join(tmpdir(), "emulators-"));
+  if (!options.dir) {
+    guard.cleanup(() => rmSync(dir, { recursive: true, force: true }));
+    writeFileSync(join(dir, "connect.mjs"), "// the connector\n");
+    writeFileSync(join(dir, ".bridex-install.yaml"), `commit: ${COMMIT}\nrepo: https://github.com/example/plugin\n`);
+  }
   const instance = createInstance();
   let fake;
   /** Start the plugin, or start it again on the same instance; `prepare` may change its ctx first. */

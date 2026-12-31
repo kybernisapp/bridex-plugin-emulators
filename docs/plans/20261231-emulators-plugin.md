@@ -174,10 +174,10 @@
 - [x] run targeted tests - must pass before task 11
 
 ### Task 11: The whole path and the live test
-- [ ] write a test of the whole path on the fakes: `emulator_open`, run the returned command in a clean environment, a second command on the same emulator, `emulator_close`
-- [ ] create `test/live/run.mjs`: open through the plugin with a fake `ctx` and the local `connect.mjs` served from this computer, install the APK given as an argument, start it, rotate, save a screenshot, check `--close`, check that after SIGKILL the lease is gone within 100 s; it prints no token or key and always releases what it took
-- [ ] test that the live script stops with a clear line when its variables are missing
-- [ ] run targeted tests - must pass before task 12
+- [x] write a test of the whole path on the fakes: `emulator_open`, run the returned command in a clean environment, a second command on the same emulator, `emulator_close`
+- [x] create `test/live/run.mjs`: open through the plugin with a fake `ctx` and the local `connect.mjs` served from this computer, install the APK given as an argument, start it, rotate, save a screenshot, check `--close`, check that after SIGKILL the lease is gone within 100 s; it prints no token or key and always releases what it took
+- [x] test that the live script stops with a clear line when its variables are missing
+- [x] run targeted tests - must pass before task 12
 
 ### Task 12: Verify acceptance criteria
 - [ ] verify all requirements from Overview are implemented
@@ -258,6 +258,8 @@ In a Debian address `+` is written `%2B` when a server asks for it. Libraries li
 **The adb session** (built in Task 9; checked with `adb` 33 on macOS and Debian's 29.0.6 on Linux ARM64 against a made-up device that speaks the `adb` protocol, not against a real emulator): `openSession` returns `{ run, lost, close }`, `runSession` uses it and already gives 75 when the emulator is lost in the middle, 128 + n for a signal, 127 and 126 for a command that cannot run, 64 for wrong use. The supervisor is `connect.mjs --supervise`; it also removes the session's folder, so SIGKILL leaves no files either. A client gets the server as `ADB_SERVER_SOCKET=tcp:127.0.0.1:<port>`: with a plain port `adb` starts a server of its own when it finds none, and that one would stay. When no `adb` can be had, the exit code is 75 but the lease is kept, because the agent can put one into `PATH`.
 
 **The lease of a command** (built in Task 10): `keepLease` renews with a time limit of 25 s per call, so a call that hangs is over before the next one. SIGINT and SIGTERM go to the command's process group; one that comes before the command starts ends the connector with 130 or 143. When the emulator does not answer, or the lease is lost before the command starts, the emulator is given back, unless the gateway already said that the lease is gone. Without an `adb` the lease gets its 10 minutes back, or is released with `--close`. When the last renewal fails, the exit code stays and one line on stderr says to call `emulator_open` before the next command. The deadline is compared with the clock of the agent's computer.
+
+**The live test** (built in Task 11): `EMULATORS_URL=… EMULATORS_TOKEN=… node test/live/run.mjs app.apk`; exit code 0 passed, 1 failed, 64 a variable or the APK is missing. The pool must not have the app installed beforehand: the script finds the package by comparing the lists before and after. `test/live.test.mjs` runs the script against the fakes; it has not run against a real pool yet, see Post-Completion.
 
 ## Post-Completion
 *No checkboxes, done by the operator with a separate approval for each step*

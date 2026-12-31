@@ -30,16 +30,8 @@ export const portIsClosed = (port) =>
     socket.on("error", () => resolve(true));
   });
 
-/** A lease with its key, and a computer whose `adb` is the made-up one. */
-export async function setup(t, { leftMs = 3_600_000 } = {}) {
-  const guard = createGuard(t);
-  const gateway = await createFakeGateway({ guard });
-  const lease = gateway.occupy({ runId: "bx-1", label: "team-a/tester", ttlMs: 600_000 });
-  const res = await fetch(`${gateway.url}/v1/leases/${lease.id}/handovers`, { method: "POST", headers: { Authorization: `Bearer ${gateway.token}` } });
-  const { secret: key } = await res.json();
-  const access = { url: gateway.url, lease: lease.id, key, until: new Date(Date.now() + leftMs).toISOString() };
-  const packed = Buffer.from(JSON.stringify(access)).toString("base64url");
-
+/** Folders of its own, and an environment with nothing else in it; its `adb` is the made-up one. */
+export function createComputer(guard) {
   const root = mkdtempSync(join(tmpdir(), "emulators-"));
   guard.cleanup(() => rmSync(root, { recursive: true, force: true }));
   // the made-up adb writes to its state folder, also where only HOME and TMPDIR may be written
@@ -53,6 +45,20 @@ export async function setup(t, { leftMs = 3_600_000 } = {}) {
     existsSync(join(state, "calls"))
       ? readFileSync(join(state, "calls"), "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line))
       : [];
+  return { root, bin, home, tmp, state, env, calls };
+}
+
+/** A lease with its key, and a computer whose `adb` is the made-up one. */
+export async function setup(t, { leftMs = 3_600_000 } = {}) {
+  const guard = createGuard(t);
+  const gateway = await createFakeGateway({ guard });
+  const lease = gateway.occupy({ runId: "bx-1", label: "team-a/tester", ttlMs: 600_000 });
+  const res = await fetch(`${gateway.url}/v1/leases/${lease.id}/handovers`, { method: "POST", headers: { Authorization: `Bearer ${gateway.token}` } });
+  const { secret: key } = await res.json();
+  const access = { url: gateway.url, lease: lease.id, key, until: new Date(Date.now() + leftMs).toISOString() };
+  const packed = Buffer.from(JSON.stringify(access)).toString("base64url");
+
+  const { root, bin, home, tmp, state, env, calls } = createComputer(guard);
   const serverCall = () => calls().find(({ args }) => args.includes("nodaemon"));
   const released = () => gateway.calls.some(({ method, path, as }) => method === "DELETE" && path === `/v1/leases/${lease.id}` && as === "key");
 
