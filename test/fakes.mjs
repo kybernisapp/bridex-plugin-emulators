@@ -295,7 +295,8 @@ export async function createFakeGateway({ guard, clock = createClock(), devices 
     onExec: () => ({ exitCode: 0, output: [["stdout", "OK\n"]] }),
     /**
      * Spoil the next calls that match. `action`: `{ status, body, headers }`,
-     * "drop" (close without an answer), "hang", or "lose" (do it, then close).
+     * "drop" (close without an answer), "hang", "lose" (do it, then close), or
+     * `{ until: promise }` (do it, but answer only then).
      */
     fault(method, path, action, times = 1) {
       faults.push({ method, path, action, times });
@@ -512,7 +513,7 @@ export async function createFakeGateway({ guard, clock = createClock(), devices 
     if (action && --faults[at].times === 0) faults.splice(at, 1);
     if (action === "drop") return void req.socket.destroy();
     if (action === "hang") return;
-    if (action && action !== "lose") {
+    if (action && action !== "lose" && !action.until) {
       res.writeHead(action.status, action.headers ?? { "Content-Type": "application/json" });
       return void res.end(typeof action.body === "string" ? action.body : JSON.stringify(action.body));
     }
@@ -533,6 +534,7 @@ export async function createFakeGateway({ guard, clock = createClock(), devices 
       if (!(e instanceof Refusal)) throw e;
       answer = [e.status, { error: { code: e.code, message: e.message } }];
     }
+    await action?.until;
     if (action === "lose") return void req.socket.destroy();
     const [status, content] = answer;
     if (status === "stream") {

@@ -15,6 +15,8 @@ The answer has a shell command. It connects this computer to your emulator and r
 - Limits: start the first command within 10 minutes; after each command the emulator waits 10 minutes for the next one; 60 minutes in all. After that it goes back to the pool with everything on it.
 - For a check in a background job, or your last one, put --close before the last "--" ("... --close -- bash check.sh"): the emulator goes back as soon as the command ends.
 
+When no emulator is free, this call waits up to 2 minutes and then tells you your place in the queue. End your run then, do not poll: you will be woken when the emulator is ready, and calling this again gives you its command.
+
 You have one emulator at a time. Calling this again gives a new command for the same emulator and 10 more minutes, or a new, empty emulator when the old one is gone. When you are done, call emulator_close: other agents wait for it.`;
 
 const CLOSE = `Give your Android emulator back to the shared pool, or withdraw your request when you still wait for one. Call it as soon as your check is done, unless the last command had --close. Everything on the emulator is deleted, and a command that still runs on it is cut off. It closes only your own emulator.`;
@@ -46,6 +48,15 @@ ${connectCommand({ ...connector, access })}
 Start it within ${minutes(Math.min(leftMs, 10 * 60_000))}. After each command the emulator waits 10 minutes for the next one. It goes back to the pool in ${minutes(leftMs)} at the latest (${access.until}). Call emulator_close when you are done.`;
 }
 
+function queued({ android, waiting: { place, orLater, preparing } }) {
+  let where = "The emulator pool has not told your place in the queue yet.";
+  if (preparing) where = "It is being prepared for you now.";
+  else if (place) where = `Your place in the queue: ${place}${orLater ? " or later" : ""}.`;
+  return `Your Android ${android} emulator is not ready yet. ${where}
+
+Your request is kept. End your run, you will be woken: when the emulator is ready, or when there will be none. Then call emulator_open to get the command. Do not wait or ask again until then. If you no longer need it, call emulator_close.`;
+}
+
 /**
  * @param {object} ctx the plugin context of Bridex
  * @param {object} options
@@ -63,10 +74,7 @@ export function registerTools(ctx, { pool, connector }) {
     },
     async handler({ android }, call) {
       const answer = await pool.open(call, android || undefined);
-      if (!answer.waiting) return text(opened(answer, connector));
-      return text(
-        `There is no free emulator yet. Your request for Android ${answer.android} keeps its place: call emulator_open again to go on waiting, or emulator_close to withdraw it.`,
-      );
+      return text(answer.waiting ? queued(answer) : opened(answer, connector));
     },
   });
 

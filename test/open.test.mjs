@@ -1,56 +1,13 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import { describe, test } from "node:test";
-import activate from "../index.mjs";
 import { labelOf } from "../pool.mjs";
-import { createClock, createFakeCtx, createFakeGateway, createGuard, until } from "./fakes.mjs";
+import { until } from "./fakes.mjs";
+import { accessIn, MINUTE, only, other, setup } from "./setup.mjs";
 
-const MINUTE = 60_000;
-const COMMIT = "0123456789abcdef0123456789abcdef01234567";
 const REQUESTS = /^\/v1\/lease-requests$/;
 const RENEW = /\/renew$/;
 const HANDOVERS = /\/handovers$/;
 const ONE_LEASE = /^\/v1\/leases\/[^/]+$/;
-
-async function setup(t, options = {}) {
-  const guard = createGuard(t);
-  const clock = createClock();
-  const gateway = await createFakeGateway({ guard, clock, ...options });
-  const dir = mkdtempSync(join(tmpdir(), "emulators-"));
-  guard.cleanup(() => rmSync(dir, { recursive: true, force: true }));
-  writeFileSync(join(dir, "connect.mjs"), "// the connector\n");
-  writeFileSync(join(dir, ".bridex-install.yaml"), `commit: ${COMMIT}\nrepo: https://github.com/example/plugin\n`);
-  const fake = createFakeCtx({ guard, clock, config: { url: gateway.url, token: gateway.token } });
-  guard.cleanup(() => fake.shutdown());
-  activate(fake.ctx, { dir, clock });
-
-  const say = async (...args) => (await fake.call(...args)).content[0].text;
-  const jobs = () => fake.instance.jobs.map((j) => [j.label, j.status]);
-  const calls = (method, path) => gateway.calls.filter((c) => c.method === method && path.test(c.path));
-  /** Let time run in steps until the promise ends: the plugin pauses between its attempts. */
-  const running = async (promise, step = 1000) => {
-    let over = false;
-    const end = () => (over = true);
-    promise.then(end, end);
-    await until(async () => over || (await clock.advance(step), over), { what: "the call to end" });
-    return promise;
-  };
-  return { ...fake, guard, clock, gateway, say, jobs, calls, running };
-}
-
-/** What the connect command hands to the connector. */
-function accessIn(answer) {
-  const packed = /EMULATOR_ACCESS='([^']+)'/.exec(answer)?.[1];
-  assert.ok(packed, answer);
-  return JSON.parse(Buffer.from(packed, "base64url").toString());
-}
-const only = (map) => {
-  assert.equal(map.size, 1);
-  return [...map.values()][0];
-};
-const other = { agent: "second", sessionKey: "agent:second:chat:1" };
 
 describe("emulator_open", () => {
   test("a free emulator: the answer has the command, a key that works and the deadline", async (t) => {
@@ -213,7 +170,7 @@ describe("waiting", () => {
     const { say, gateway, clock, jobs, calls, running } = await setup(t);
     const busy = gateway.occupy();
     const start = clock.now();
-    assert.match(await running(say("emulator_open"), 5000), /no free emulator yet/);
+    assert.match(await running(say("emulator_open"), 5000), /Your place in the queue: 1\./);
     assert.ok(clock.now() - start <= 150_000, `${clock.now() - start} ms`);
     assert.deepEqual(jobs(), [["emulators: queue 34", "running"]]);
     await assert.rejects(say("emulator_open", { android: "35" }), /already wait for an Android 34/);
@@ -242,9 +199,9 @@ describe("waiting", () => {
     assert.match(await say("emulator_close"), /goes straight back/);
     await open;
     gateway.finishBoots();
-    await until(() => jobs()[0][1] === "succeeded");
+    await until(() => jobs().every(([, status]) => status === "succeeded"));
     assert.equal(gateway.leases.size, 0);
-    assert.equal(jobs().length, 1);
+    assert.deepEqual(jobs().map(([label]) => label), ["emulators: queue 34", "emulators: closing"]);
   });
 
   test("a request that fails says why", async (t) => {

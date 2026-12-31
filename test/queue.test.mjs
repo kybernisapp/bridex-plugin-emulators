@@ -1,0 +1,360 @@
+import assert from "node:assert/strict";
+import { describe, test } from "node:test";
+import { until } from "./fakes.mjs";
+import { accessIn, MINUTE, only, other, setup } from "./setup.mjs";
+
+const REQUESTS = /^\/v1\/lease-requests$/;
+const ONE_REQUEST = /^\/v1\/lease-requests\/[^/]+$/;
+const ONE_LEASE = /^\/v1\/leases\/[^/]+$/;
+const third = { agent: "third", sessionKey: "agent:third:chat:1" };
+
+/** A pool whose only emulator another agent of the instance has. */
+async function busyPool(t, options) {
+  const env = await setup(t, options);
+  const busy = env.gateway.occupy();
+  return {
+    ...env,
+    free: () => env.gateway.endLease(busy.id),
+    /** Open, wait in vain and be sent away. */
+    leaveWaiting: (by = {}, args = {}) => env.running(env.say("emulator_open", args, by), 5000),
+    /** Let time pass while the plugin works, until the check holds. */
+    passing: (check, what) => until(async () => (await env.clock.advance(1000), check()), { what }),
+    requestOf: (agent) => [...env.gateway.requests.values()].findLast((r) => r.label === `team-a/${agent}`),
+    leaseOf: (agent) => [...env.gateway.leases.values()].find((l) => l.label === `team-a/${agent}`),
+  };
+}
+
+describe("a busy pool", () => {
+  test("after 120 s the agent gets its place and is sent away; the job stays as it was", async (t) => {
+    const { clock, leaveWaiting, jobs, instance } = await busyPool(t);
+    const start = clock.now();
+    const answer = await leaveWaiting();
+    const waited = clock.now() - start;
+    assert.ok(waited >= 120_000 && waited <= 130_000, `${waited} ms`);
+    assert.match(answer, /Your place in the queue: 1\.\n/);
+    assert.match(answer, /End your run, you will be woken/);
+    assert.deepEqual(jobs(), [["emulators: queue 34", "running"]]);
+    assert.equal(instance.wakeCalls.length, 0);
+  });
+
+  test("an emulator that is being prepared is told as such", async (t) => {
+    const { gateway, leaveWaiting, free } = await busyPool(t);
+    gateway.holdBoots = true;
+    free();
+    assert.match(await leaveWaiting(), /being prepared for you now/);
+  });
+
+  test("the grant wakes the agent once, in its conversation, with the lease job there and the queue job over", async (t) => {
+    const { leaveWaiting, free, jobs, instance, ctx } = await busyPool(t);
+    const states = [];
+    const { wakeAgent } = ctx;
+    ctx.wakeAgent = (wake) => {
+      states.push(jobs());
+      wakeAgent(wake);
+    };
+    await leaveWaiting();
+    free();
+    await until(() => jobs()[0][1] === "succeeded");
+    assert.deepEqual(states, [[["emulators: queue 34", "running"], ["emulators: lease 34", "running"]]]);
+    const { prompt, ...wake } = instance.wakeCalls[0];
+    assert.deepEqual(wake, { workspace: "team-a", agent: "tester", key: `emulators:${instance.jobs[0].externalId}`, sessionKey: "agent:tester:chat:1" });
+    assert.match(prompt, /Android 34 emulator is ready\. Call emulator_open/);
+  });
+
+  test("without a conversation the wake names none", async (t) => {
+    const { leaveWaiting, free, instance } = await busyPool(t);
+    await leaveWaiting({ sessionKey: null });
+    free();
+    await until(() => instance.wakeCalls.length === 1);
+    assert.ok(!("sessionKey" in instance.wakeCalls[0]));
+  });
+
+  test("the wake goes to the conversation that asked last", async (t) => {
+    const { leaveWaiting, free, instance } = await busyPool(t);
+    await leaveWaiting();
+    await leaveWaiting({ sessionKey: "agent:tester:chat:2" });
+    free();
+    await until(() => instance.wakeCalls.length === 1);
+    assert.equal(instance.wakeCalls[0].sessionKey, "agent:tester:chat:2");
+  });
+
+  test("an agent whose call still waits is not woken", async (t) => {
+    const { say, free, calls, instance } = await busyPool(t);
+    const open = say("emulator_open");
+    await until(() => calls("GET", ONE_REQUEST).length === 1);
+    free();
+    accessIn(await open);
+    assert.equal(instance.wakeCalls.length, 0);
+  });
+
+  test("the woken agent's open returns the command and withdraws a wake that has not started", async (t) => {
+    const { say, leaveWaiting, free, instance, leaseOf, calls } = await busyPool(t);
+    await leaveWaiting();
+    free();
+    await until(() => instance.wakes.length === 1);
+    assert.equal(accessIn(await say("emulator_open")).lease, leaseOf("tester").id);
+    assert.equal(instance.wakes.length, 0);
+    assert.equal(calls("POST", REQUESTS).length, 1);
+  });
+
+  test("a close after the grant withdraws the wake too", async (t) => {
+    const { say, leaveWaiting, free, instance, gateway } = await busyPool(t);
+    await leaveWaiting();
+    free();
+    await until(() => instance.wakes.length === 1);
+    assert.match(await say("emulator_close"), /^Closed/);
+    assert.equal(instance.wakes.length, 0);
+    assert.equal(gateway.leases.size, 0);
+  });
+
+  test("a wake that Bridex refuses does not lose the emulator", async (t) => {
+    const { say, leaveWaiting, free, ctx, jobs, logs, leaseOf } = await busyPool(t);
+    ctx.wakeAgent = () => {
+      throw new Error("no such agent");
+    };
+    await leaveWaiting();
+    free();
+    await until(() => jobs()[0][1] === "succeeded");
+    assert.match(logs.at(-1).text, /could not wake team-a\/tester/);
+    assert.equal(accessIn(await say("emulator_open")).lease, leaseOf("tester").id);
+  });
+});
+
+describe("a request that ends without an emulator", () => {
+  const endings = {
+    "it failed": [(gateway, id) => gateway.failRequest(id, "PROVISION_FAILED", "secret text"), /could not prepare the emulator/],
+    "someone else cancelled it": [(gateway, id) => gateway.cancelRequest(id), /cancelled the request/],
+    "the gateway does not know it": [
+      (gateway, id) => {
+        gateway.fault("GET", ONE_REQUEST, { status: 404, body: { error: { code: "UNKNOWN_LEASE_REQUEST", message: "x" } } });
+        gateway.requests.get(id).state = "downloading"; // a change ends the wait that runs
+        gateway.occupy();
+      },
+      /does not know this request any more/,
+    ],
+  };
+  for (const [name, [end, reason]] of Object.entries(endings))
+    test(`${name}: the agent is woken once with the reason`, async (t) => {
+      const { gateway, leaveWaiting, jobs, instance, passing, clock, say } = await busyPool(t);
+      await leaveWaiting();
+      end(gateway, only(gateway.requests).id);
+      await passing(() => jobs()[0][1] === "failed", "the job to fail");
+      await clock.advance(5 * MINUTE);
+      assert.equal(instance.wakeCalls.length, 1);
+      assert.match(instance.wakeCalls[0].prompt, reason);
+      assert.doesNotMatch(instance.wakeCalls[0].prompt, /secret text/);
+      assert.equal(instance.wakeCalls[0].sessionKey, "agent:tester:chat:1");
+      assert.match(await say("emulator_close"), /nothing to close/);
+    });
+
+  test("an outage and a 503 keep it", async (t) => {
+    const { gateway, leaveWaiting, jobs, instance, free, calls, passing } = await busyPool(t);
+    await leaveWaiting();
+    gateway.fault("GET", ONE_REQUEST, "drop", 3);
+    gateway.fault("GET", ONE_REQUEST, { status: 503, body: { error: { code: "NO_CAPACITY", message: "x" } } }, 3);
+    const before = calls("GET", ONE_REQUEST).length;
+    await passing(() => calls("GET", ONE_REQUEST).length >= before + 7, "the attempts");
+    assert.deepEqual(jobs(), [["emulators: queue 34", "running"]]);
+    assert.equal(instance.wakeCalls.length, 0);
+    free();
+    await passing(() => instance.wakeCalls.length === 1, "the wake");
+    assert.match(instance.wakeCalls[0].prompt, /is ready/);
+  });
+
+  test("a request the gateway could not be given at first wakes the agent when it is granted", async (t) => {
+    const { say, gateway, running, clock, instance } = await setup(t);
+    gateway.fault("POST", REQUESTS, "drop", 4);
+    await assert.rejects(running(say("emulator_open")), /End your run: you will be woken/);
+    await until(async () => (await clock.advance(1000), instance.wakeCalls.length === 1), { what: "the wake" });
+    assert.match(instance.wakeCalls[0].prompt, /is ready/);
+  });
+});
+
+describe("several agents of one instance", () => {
+  test("two: the second is kept here, sent when the first is over, and woken", async (t) => {
+    const { say, leaveWaiting, free, gateway, instance, requestOf, leaseOf, passing, calls } = await busyPool(t);
+    assert.match(await leaveWaiting(), /queue: 1\./);
+    assert.match(await leaveWaiting(other), /queue: 2 or later\./);
+    assert.equal(gateway.requests.size, 1);
+    // refused once, then kept without asking again and again
+    assert.equal(calls("POST", REQUESTS).length, 2);
+
+    free();
+    await until(() => requestOf("second"));
+    assert.deepEqual(instance.wakeCalls.map((w) => w.agent), ["tester"]);
+    await say("emulator_open");
+    await say("emulator_close");
+    await passing(() => instance.wakeCalls.length === 2, "the second wake");
+    assert.equal(instance.wakeCalls[1].agent, "second");
+    assert.equal(accessIn(await say("emulator_open", {}, other)).lease, leaseOf("second").id);
+    const ids = calls("POST", REQUESTS).filter((c) => c.body.label === "team-a/second").map((c) => c.body.runId);
+    assert.equal(new Set(ids).size, 1);
+  });
+
+  test("three: in the order they asked, also when the first gives up", async (t) => {
+    const { say, leaveWaiting, free, instance, requestOf, passing, calls } = await busyPool(t);
+    const sentByThird = () => calls("POST", REQUESTS).filter((c) => c.body.label === "team-a/third").length;
+    await leaveWaiting();
+    await leaveWaiting(other);
+    assert.match(await leaveWaiting(third), /queue: 3 or later\./);
+    await say("emulator_close");
+    await until(() => requestOf("second"));
+    // behind the second, so it does not even try
+    assert.equal(sentByThird(), 0);
+    free();
+    await until(() => requestOf("third"));
+    assert.deepEqual(instance.wakeCalls.map((w) => w.agent), ["second"]);
+    await say("emulator_close", {}, other);
+    await passing(() => instance.wakeCalls.length === 2, "the third wake");
+    assert.equal(instance.wakeCalls[1].agent, "third");
+  });
+
+  test("three at once with free emulators all get one", async (t) => {
+    const { say, gateway } = await setup(t, { devices: 3 });
+    gateway.holdBoots = true;
+    const opens = [{}, other, third].map((by) => say("emulator_open", {}, by));
+    await until(() => gateway.requests.size === 1);
+    gateway.finishBoots();
+    const leases = (await Promise.all(opens)).map((a) => accessIn(a).lease);
+    assert.equal(new Set(leases).size, 3);
+  });
+
+  test("one that is kept here can be closed at once; the gateway never hears of it", async (t) => {
+    const { say, leaveWaiting, free, gateway, calls, clock } = await busyPool(t);
+    await leaveWaiting();
+    await leaveWaiting(other);
+    assert.match(await say("emulator_close", {}, other), /has no emulator and no request of yours/);
+    free();
+    await clock.advance(MINUTE);
+    assert.equal(gateway.requests.size, 1);
+    assert.equal(calls("DELETE", ONE_REQUEST).length, 0);
+  });
+
+  test("a refusal that arrives after the request before it is over is not taken for the limit", async (t) => {
+    const { say, gateway, leaveWaiting, calls, instance, jobs } = await busyPool(t);
+    await leaveWaiting();
+    const late = Promise.withResolvers();
+    gateway.fault("POST", REQUESTS, { until: late.promise });
+    const open = say("emulator_open", {}, other);
+    await until(() => calls("POST", REQUESTS).length === 2);
+    await say("emulator_close");
+    late.resolve();
+    await until(() => calls("POST", REQUESTS).length === 3);
+    gateway.devices = 2;
+    gateway.occupy({ ttlMs: 1 }); // the queue looks at the free places when a lease ends
+    gateway.endLease([...gateway.leases.keys()].at(-1));
+    accessIn(await open);
+    assert.equal(instance.wakeCalls.length, 0);
+    assert.deepEqual(jobs()[1], ["emulators: queue 34", "succeeded"]);
+  });
+
+  test("an emulator that cannot be given back yet does not hold up the next agent", async (t) => {
+    const { say, leaveWaiting, free, gateway, requestOf, jobs } = await busyPool(t);
+    gateway.holdBoots = true;
+    free();
+    await leaveWaiting();
+    await say("emulator_close");
+    await leaveWaiting(other);
+    gateway.fault("DELETE", ONE_LEASE, "drop", 100);
+    gateway.finishBoots();
+    await until(() => requestOf("second"));
+    assert.deepEqual(jobs()[1], ["emulators: closing", "running"]);
+  });
+
+  test("the limit, met when its turn comes, is reported by a wake", async (t) => {
+    const { leaveWaiting, free, gateway, instance, jobs } = await busyPool(t);
+    await leaveWaiting();
+    await leaveWaiting(other);
+    gateway.maxPerRequester = 1;
+    free();
+    await until(() => instance.wakeCalls.length === 2);
+    assert.match(instance.wakeCalls.find((w) => w.agent === "second").prompt, /reached its limit/);
+    assert.deepEqual(jobs()[1], ["emulators: queue 34", "failed"]);
+  });
+});
+
+describe("closing", () => {
+  test("while queued, after the agent was sent away: cancelled, nobody is woken", async (t) => {
+    const { say, leaveWaiting, free, gateway, jobs, instance, clock } = await busyPool(t);
+    await leaveWaiting();
+    assert.match(await say("emulator_close"), /has no emulator and no request of yours/);
+    free();
+    await clock.advance(MINUTE);
+    assert.equal(only(gateway.requests).state, "cancelled");
+    assert.deepEqual(jobs(), [["emulators: queue 34", "succeeded"]]);
+    assert.equal(instance.wakeCalls.length, 0);
+  });
+
+  test("while booting: a closing job with the same id, and a new open makes its own request", async (t) => {
+    const { say, leaveWaiting, free, gateway, jobs, instance } = await busyPool(t);
+    gateway.holdBoots = true;
+    free();
+    await leaveWaiting();
+    assert.match(await say("emulator_close"), /goes straight back/);
+    assert.deepEqual(jobs(), [["emulators: queue 34", "succeeded"], ["emulators: closing", "running"]]);
+    assert.equal(instance.jobs[1].externalId, instance.jobs[0].externalId);
+
+    const open = say("emulator_open", { android: "35" });
+    await until(() => jobs().length === 3);
+    gateway.finishBoots();
+    const { lease } = accessIn(await open);
+    assert.equal(only(gateway.leases).id, lease);
+    assert.equal(only(gateway.leases).os, "35");
+    assert.deepEqual(jobs()[1], ["emulators: closing", "succeeded"]);
+    assert.equal(instance.wakeCalls.length, 0);
+  });
+
+  test("at the moment of the grant: the lease goes back in the same call", async (t) => {
+    const { say, leaveWaiting, free, gateway, jobs, instance, calls } = await busyPool(t);
+    await leaveWaiting();
+    // the plugin does not hear of the grant before it cancels
+    await until(() => calls("GET", ONE_REQUEST).length > 0);
+    gateway.fault("DELETE", ONE_REQUEST, { status: 409, body: { error: { code: "REQUEST_NOT_CANCELLABLE", message: "x" } } });
+    const close = say("emulator_close");
+    free();
+    assert.match(await close, /^Closed/);
+    await until(() => jobs().every(([, status]) => status === "succeeded"));
+    assert.equal(gateway.leases.size, 0);
+    assert.equal(instance.wakeCalls.length, 0);
+  });
+
+  test("while the reason of a failure is looked up: nobody is woken", async (t) => {
+    const { say, leaveWaiting, gateway, jobs, instance, calls } = await busyPool(t);
+    await leaveWaiting();
+    const late = Promise.withResolvers();
+    const catalogs = calls("GET", /catalog/).length;
+    gateway.fault("GET", /catalog/, { until: late.promise });
+    gateway.failRequest(only(gateway.requests).id, "RUNTIME_MISSING");
+    await until(() => calls("GET", /catalog/).length === catalogs + 1);
+    const close = say("emulator_close");
+    late.resolve();
+    assert.match(await close, /^Closed/);
+    assert.deepEqual(jobs(), [["emulators: queue 34", "succeeded"]]);
+    assert.equal(instance.wakeCalls.length, 0);
+  });
+
+  test("a release that fails at first is tried again until the emulator is back", async (t) => {
+    const { say, leaveWaiting, free, gateway, jobs, instance, passing } = await busyPool(t);
+    gateway.holdBoots = true;
+    free();
+    await leaveWaiting();
+    await say("emulator_close");
+    gateway.fault("DELETE", ONE_LEASE, "drop", 2);
+    gateway.finishBoots();
+    await until(() => gateway.leases.size === 1);
+    assert.deepEqual(jobs()[1], ["emulators: closing", "running"]);
+    await passing(() => jobs()[1][1] === "succeeded", "the release");
+    assert.equal(gateway.leases.size, 0);
+    assert.equal(instance.wakeCalls.length, 0);
+  });
+
+  test("a cancel that does not get through is tried again", async (t) => {
+    const { say, leaveWaiting, gateway, jobs, passing } = await busyPool(t);
+    await leaveWaiting();
+    gateway.fault("DELETE", ONE_REQUEST, "drop");
+    assert.match(await say("emulator_close"), /goes straight back/);
+    assert.deepEqual(jobs(), [["emulators: queue 34", "succeeded"], ["emulators: closing", "running"]]);
+    await passing(() => jobs()[1][1] === "succeeded", "the cancel");
+    assert.equal(only(gateway.requests).state, "cancelled");
+  });
+});

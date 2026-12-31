@@ -111,14 +111,14 @@
 - [x] run targeted tests - must pass before task 4
 
 ### Task 4: Queue, wake-up and closing
-- [ ] after 120 s of waiting answer with the place in the queue and "end your run, you will be woken"; the job exists already, only the answer changes
-- [ ] poll while there are own jobs: on a grant track the lease job, wake the agent in its conversation (`key: emulators:<id>`, no `sessionKey` when it is null), then settle the queue job; `emulator_open` by the woken agent returns the command and withdraws a wake that has not started
-- [ ] on a request that failed, was cancelled by someone else or is unknown to the gateway wake the agent once with the reason and settle the job as failed; network errors and 503 keep it
-- [ ] `emulator_close` cancels a waiting request; on 409 without a lease track `emulators: closing` with the same id and settle the queue job: the poller releases the lease as soon as it is granted and wakes nobody, and a new `emulator_open` starts its own request
-- [ ] ➕ only one request of an instance can wait at the gateway (see ⚠️ under Technical Details): when an own request already waits, a 409 `REQUESTER_ALREADY_LEASED` keeps the queue job, and the poller sends the request again, oldest job first, when the one before it is over; the same 409 without an own waiting request is the limit and is reported; test it with two and three agents
-- [ ] write tests for the queue, the wake-up, a failed request, the woken agent's open
-- [ ] write tests for close while queued, while booting, at the moment of the grant, and with a release that fails at first
-- [ ] run targeted tests - must pass before task 5
+- [x] after 120 s of waiting answer with the place in the queue and "end your run, you will be woken"; the job exists already, only the answer changes
+- [x] poll while there are own jobs: on a grant track the lease job, wake the agent in its conversation (`key: emulators:<id>`, no `sessionKey` when it is null), then settle the queue job; `emulator_open` by the woken agent returns the command and withdraws a wake that has not started
+- [x] on a request that failed, was cancelled by someone else or is unknown to the gateway wake the agent once with the reason and settle the job as failed; network errors and 503 keep it
+- [x] `emulator_close` cancels a waiting request; on 409 without a lease track `emulators: closing` with the same id and settle the queue job: the poller releases the lease as soon as it is granted and wakes nobody, and a new `emulator_open` starts its own request
+- [x] ➕ only one request of an instance can wait at the gateway (see ⚠️ under Technical Details): when an own request already waits, a 409 `REQUESTER_ALREADY_LEASED` keeps the queue job, and the poller sends the request again, oldest job first, when the one before it is over; the same 409 without an own waiting request is the limit and is reported; test it with two and three agents
+- [x] write tests for the queue, the wake-up, a failed request, the woken agent's open
+- [x] write tests for close while queued, while booting, at the moment of the grant, and with a release that fails at first
+- [x] run targeted tests - must pass before task 5
 
 ### Task 5: Time limit and restart
 - [ ] the deadline of a lease is its `createdAt` plus 60 minutes (constant): release it then; settle the job of a lease that ended by itself, waking nobody
