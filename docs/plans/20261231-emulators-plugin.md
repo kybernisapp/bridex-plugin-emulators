@@ -11,6 +11,8 @@
 - **Rejected alternatives**: everything through plugin tools (every tap a separate call, existing `adb` scripts useless); no plugin, a common token and script in the agents' image (every agent could run commands on the pool's computers).
 - **Verified facts** (checked against the running gateway on 2026-12-31 unless said otherwise):
   - A lease is granted in about 2 s when an emulator is free. With a handover key: renew answers 200, a new lease request 403. The key dies with the lease.
+  - A repeated request with the same `Idempotency-Key` returns the same request. A `runId` chosen by the caller stays on the lease and is in the list of leases. The list has no `createdAt` and no `os`; a single lease has both.
+  - `adb emu rotate` through exec answers `OK` with the instance's token and 403 with a handover key.
   - A lease with a 60 s TTL was back in the pool 59 s after its holder was killed.
   - Node 22's global `WebSocket` sends an `Authorization` header given as `new WebSocket(url, { headers })`.
   - Debian bookworm's `adb` (29.0.6) and its libraries, about 1 MB, run from a user folder with `LD_LIBRARY_PATH`, as an unprivileged user, on ARM64, and install and start an app on a pool emulator.
@@ -29,11 +31,11 @@
 - **Every task includes new or updated tests**, success and error cases, as separate items. Targeted tests pass before the next task starts.
 - Update this plan when the scope changes.
 - **This repository is public.** No internal addresses, machine names, user names, tokens or keys in code, tests, docs or commit messages. Examples use `https://pool.example.com`.
-- The pool's token never appears in a tool answer, a log line or an error. Errors of the gateway are passed on as code and message only.
+- The pool's token never appears in a tool answer, a log line or an error. Error texts are the plugin's own: the gateway's text can name leases of other agents.
 
 ## Testing Strategy
 - **Unit tests** against a fake gateway in `test/fakes.mjs`: a real local HTTP and WebSocket server that behaves as described under Technical Details, with a clock and timers the test controls, and a fake `ctx`.
-- **Connector tests** start `connect.mjs` as a real process against the fake gateway, with a fake `adb` first in `PATH`. No network, no real `adb`.
+- **Connector tests** call the exported functions with injected clock, intervals and pins; real processes are used for exit codes, signals, SIGKILL and the sandbox. A fake `adb` comes first in `PATH`. No network, no real `adb`.
 - **Sandbox test** on macOS runs the connector under `sandbox-exec` with writes denied except its HOME and `$TMPDIR`; skipped elsewhere.
 - **Live test** `test/live/run.mjs` needs `EMULATORS_URL` and `EMULATORS_TOKEN` and is not part of `npm test`.
 
@@ -52,119 +54,157 @@
 - 2026-12-31 design: **accepted** - one emulator per agent, enforced by the plugin; the gateway counts a whole instance as one requester and needs a higher `lease.maxPerRequester`.
 - 2026-12-31 design: **accepted** - a busy pool: wait up to 2 minutes in the call, then let the agent go and wake it.
 - 2026-12-31 design: **accepted** - a restart or reload keeps emulators and queue places; state lives in `ctx.jobs` and in the gateway, there is no state file.
+- 2026-12-31 grill: **accepted** - the queue job is tracked before the request is sent, and the plugin's own `runId`/`Idempotency-Key` ties job, request and lease together (Tasks 3, 5) - decided by grill: `GET /v1/leases` does not show waiting requests and the gateway drops `requestId` on restart; replay and `runId` checked on the running gateway.
+- 2026-12-31 grill: **accepted** - the grant time and Android version come from `GET /v1/leases/<id>` (Technical Details, Task 5) - decided by grill: the list has neither, checked on the running gateway.
+- 2026-12-31 grill: **accepted** - closing a request whose device is being prepared leaves a `closing` job that releases the later grant (Task 4) - decided by grill: 409 `REQUEST_NOT_CANCELLABLE` comes before a lease exists.
+- 2026-12-31 grill: **accepted** - a failed request wakes the agent with the reason (Task 4) - decided by grill: the agent was told to end its run.
+- 2026-12-31 grill: **accepted** - wakes may repeat after a crash, never after an orderly reload (Task 5) - decided by grill: `wakeAgent` returns nothing and merges only pending wakes.
+- 2026-12-31 grill: **accepted** - reopening renews first and replaces a lease that has ended (Task 3) - decided by grill: background wakes may start late.
+- 2026-12-31 grill: **accepted** - the per-agent lock is not held while waiting; one deadline per tool call (Task 3) - decided by grill: two waits of 120 s exceed the limit of a tool call.
+- 2026-12-31 grill: **accepted** - the connector renews to 90 s before anything else and one renewal at a time (Task 10) - decided by grill: a renewal sets the deadline to now plus its TTL.
+- 2026-12-31 grill: **accepted** - the deadline travels in `EMULATOR_ACCESS`, so it holds while the server is away; 60 minutes is a constant, not a setting (Tasks 2, 5, 10) - decided by grill: the handover key may renew; the accepted decision names one value.
+- 2026-12-31 grill: **accepted** - limits for a tunnel that never opens, and a check of the lease after a failed upgrade (Tasks 7, 9) - decided by grill: `WebSocket` hides the HTTP status.
+- 2026-12-31 grill: **accepted** - one `adb` connection at a time instead of a general multiplexer (Task 7) - decided by grill: an `adb` server keeps one TCP connection per network device.
+- 2026-12-31 grill: **accepted** - the key leaves the environment before the first child process; hash check on every start, checked source data, private cache folder (Tasks 2, 9) - decided by grill: children inherit the environment; the cache is writable by the agent.
+- 2026-12-31 grill: **accepted** - a supervisor ends `adb` and the agent's command when the connector is killed (Task 9) - decided by grill: a killed process cannot pass on a signal.
+- 2026-12-31 grill: **accepted** - the plugin writes its own error texts (Task 1) - decided by grill: the gateway's `REQUESTER_ALREADY_LEASED` names another agent's lease.
+- 2026-12-31 grill: **accepted** - no fallback to a version tag; without install data the plugin asks to be installed properly (Task 2) - decided by grill: the installer writes `repo` and `commit` for both ways of installing; a tag could differ from the installed copy.
+- 2026-12-31 grill: **accepted** - `emulator_status` shows only the agent's own state (Task 6) - decided by grill: no flow uses the pool's numbers.
+- 2026-12-31 grill: **accepted** - the old connector task became three, the plugin's queue and restart two, the leak check moved to Task 1 and coverage to the validation commands - decided by grill: the parts fail independently; a ticked line is no check.
+- 2026-12-31 grill: **accepted** - connector parts take clock, intervals and pins as parameters, a stub exists from Task 2 (Tasks 2, 7) - decided by grill: a test cannot move the clock of another process; Tasks 2 and 3 need the file's hash.
 
 ## Validation Commands
 - npm ci
 - npm run check
-- npm test
+- npm run coverage
 
 ## Implementation Steps
 
 ### Task 1: Repository skeleton and the gateway client
-- [ ] create `package.json` (`type: module`, private, `engines.node >= 22`, scripts `test` = `node --test "test/*.test.mjs"` and `check` = `node --check` over every `.mjs` file) with exact dev dependencies `zod` 4 and `ws` 8, and commit `package-lock.json`
-- [ ] create `gateway.mjs`: a client over the global `fetch` with `requestLease`, `waitRequest`, `cancelRequest`, `leases`, `release`, `handover`, `exec`, `identity`, `catalog`, each with a time limit; `https:` only, `http:` for loopback addresses
-- [ ] throw `GatewayError { status, code, message }`; replace the token with `***` in every message before it leaves the module
-- [ ] create `test/fakes.mjs` with the fake gateway (requests, queue, grants, TTL, handover scope, exec stream, tunnel endpoint) and the fake `ctx`
+- [ ] create `package.json` (`type: module`, private, `version` 0.1.0, `engines.node >= 22`; scripts `test` = `node --test "test/*.test.mjs"`, `check` = `node --check` over every `.mjs` file, `coverage` = the tests with `--experimental-test-coverage --test-coverage-lines=80`) with exact dev dependencies `zod` 4 and `ws` 8, and commit `package-lock.json`
+- [ ] create `gateway.mjs`: a client over the global `fetch` with `requestLease`, `waitRequest`, `cancelRequest`, `leases`, `lease`, `renew`, `release`, `handover`, `exec`, `identity`, `catalog`, each with a time limit; `Content-Type: application/json` on every body; `https:` only, `http:` for loopback addresses
+- [ ] throw `GatewayError { status, code }` with a message written by the plugin for every known code and a general one otherwise; the gateway's own text goes nowhere, because it can name leases of other agents of the instance
+- [ ] create `test/fakes.mjs` with the fake `ctx` and the fake gateway without its tunnel: requests, queue, idempotent replay, grants, TTL, handover scope, exec stream, 415 without the content type
+- [ ] let the fakes fail a test when the pool's token appears in a tool answer, log line, error, job or wake prompt, or the one-device key anywhere but in the answer of `emulator_open`; test that a planted leak fails
 - [ ] write tests for the client: success of every call, exec stream split across chunks
-- [ ] write tests for errors: JSON errors, non-JSON answers, time-out, refused connection, plain `http:` address, token never in a message
+- [ ] write tests for errors: JSON errors, non-JSON answers, time-out, refused connection, plain `http:` address, a message with another agent's lease
 - [ ] run targeted tests - must pass before task 2
 
 ### Task 2: Settings, health check and the connect command
-- [ ] create `plugin.yaml`: `name: emulators`, `kind: integration`, `config_schema` with `url` and `token` (`secret: true`), both required, and `max_minutes` (default 60, 5 to 240)
-- [ ] create `index.mjs` with `activate(ctx)`: `needsConfig` when a setting is empty, `registerCheck` that calls identity and catalog and names the Android versions, `onShutdown`
-- [ ] create `command.mjs` with a pure `connectCommand({ repo, ref, sha256, access })` that returns the one-line shell command described under Technical Details, and `installedSource(dir)` that reads `repo` and `commit` from `.bridex-install.yaml`, or falls back to the tag `v<version>`
-- [ ] write tests for the settings: missing, wrong token, unreachable gateway, good
-- [ ] write tests that run the command in `sh` with a local file server: first download, second run from the cache, two at once, wrong hash refused, HOME with a space
+- [ ] create `plugin.yaml`: `name: emulators`, `version` equal to `package.json`, `kind: integration`, `config_schema` with `url` and `token` (`secret: true`), both required
+- [ ] create `index.mjs` with `activate(ctx)`: `needsConfig` when a setting is empty or the plugin was not installed by the installer (no `repo` and `commit`), `registerCheck` that calls identity and catalog and names the Android versions, `onShutdown`
+- [ ] create a stub `connect.mjs` that prints one line and exits 1; tasks 6 to 10 fill it. `activate` computes its SHA-256 from the file
+- [ ] create `command.mjs`: `installedSource(dir)` reads `.bridex-install.yaml` and accepts only `https://github.com/<owner>/<repo>` and a 40-digit commit; `connectorUrl(source)`; `connectCommand({ sourceUrl, sha256, access })` returns the one-line shell command described under Technical Details with every value quoted
+- [ ] write tests for the settings: missing, wrong token, unreachable gateway, good, missing install data, equal versions
+- [ ] write tests that run the command in `sh` with a local file server: first download, second run from the cache, two at once, wrong hash refused, a changed cached file replaced, a link in its place refused, HOME with a space, shell characters in the source refused
 - [ ] run targeted tests - must pass before task 3
 
 ### Task 3: emulator_open and emulator_close
-- [ ] add `emulator_open { android?: string }`: one request with TTL 10 minutes, label `<workspace>/<agent>` cut to 64 printable characters, an idempotency key; on a grant track the job, make a handover key and answer with the command, a two-line example and the time limits
-- [ ] an agent that already holds an emulator gets a fresh key and command for the same one; asking for another Android version is refused with the advice to close first; calls of one agent run one after the other
+- [ ] add `emulator_open { android?: string }`: make a random id `bx-<uuid>`, track the job `emulators: queue <android>` with it as `externalId`, then send the request with that id as `runId` and `Idempotency-Key`, TTL 10 minutes, label `<workspace>/<agent>` cut to 64 printable characters; on a grant track `emulators: lease <android>` with the same id, settle the queue job, make a handover key and answer with the command, a two-line example and the time limits
+- [ ] an agent that already holds an emulator: renew it to 10 minutes (never past its deadline) and answer with a fresh key and command; when the lease is gone, settle its job and make a new request in the same call; another Android version is refused with the advice to close first
+- [ ] hold the agent's lock only while state changes, not while waiting: a second open joins the running wait, a close interrupts it; one deadline of 150 s covers a whole tool call
 - [ ] add `emulator_close`: release, settle the job, say so when there was nothing to close; only the agent's own emulator can be closed
-- [ ] write the tool descriptions as the agent's only instruction: when to use it, put the whole check in one script, `--close` for background jobs, what survives between commands, never print the key elsewhere
-- [ ] write tests for the grant, the repeated open, two agents, two workspaces with agents of the same name, close
-- [ ] write tests for errors: unknown Android version lists the available ones, gateway down, limit per requester reached, a grant whose handover fails is released
+- [ ] write the tool descriptions as the agent's only instruction: when to use it, put the whole check in one script, one command at a time on an emulator, `--close` for background jobs, what survives between commands, never copy the key elsewhere
+- [ ] write tests for the grant, reopening with 5 s left and after the lease ended, two opens at once, two agents, two workspaces with agents of the same name, close
+- [ ] write tests for errors: unknown Android version lists the available ones, gateway down, a lost answer to the request (the replay finds the same one), limit per requester reached, a grant whose handover fails is released
 - [ ] run targeted tests - must pass before task 4
 
-### Task 4: Queue, wake-up, time limit and restart
-- [ ] wait up to 120 s in `emulator_open`, then track the request as a queue job and answer with the place in the queue and "end your run, you will be woken"
-- [ ] poll while there are own jobs: on a grant track the lease job, wake the agent once in its conversation (`key: emulators:<requestId>`), then settle the queue job; `emulator_open` by the woken agent returns the command and withdraws a wake that has not started
-- [ ] release a lease `max_minutes` after its grant; settle the job of a lease that ended by itself; `emulator_close` cancels a waiting request, and releases when the grant came first
-- [ ] on `activate` adopt own jobs from `ctx.jobs.pending()` and match them with `GET /v1/leases` by `requestId`; on `onShutdown` stop timers and pending waits, release nothing, wake nobody
-- [ ] write tests for the queue, the wake-up, a failed request, cancel against grant, the time limit, an emulator never picked up
-- [ ] write tests for reload during a wait, restart with a queued and with a held emulator, gateway away for a while: nothing released, nobody woken twice
+### Task 4: Queue, wake-up and closing
+- [ ] after 120 s of waiting answer with the place in the queue and "end your run, you will be woken"; the job exists already, only the answer changes
+- [ ] poll while there are own jobs: on a grant track the lease job, wake the agent in its conversation (`key: emulators:<id>`, no `sessionKey` when it is null), then settle the queue job; `emulator_open` by the woken agent returns the command and withdraws a wake that has not started
+- [ ] on a request that failed, was cancelled by someone else or is unknown to the gateway wake the agent once with the reason and settle the job as failed; network errors and 503 keep it
+- [ ] `emulator_close` cancels a waiting request; on 409 without a lease track `emulators: closing` with the same id and settle the queue job: the poller releases the lease as soon as it is granted and wakes nobody, and a new `emulator_open` starts its own request
+- [ ] write tests for the queue, the wake-up, a failed request, the woken agent's open
+- [ ] write tests for close while queued, while booting, at the moment of the grant, and with a release that fails at first
 - [ ] run targeted tests - must pass before task 5
 
-### Task 5: emulator_status and emulator_rotate
-- [ ] add `emulator_status`: the agent's own emulator or place in the queue, minutes left, busy and free emulators, Android versions; no leases of others by name
-- [ ] add `emulator_rotate`: `adb emu rotate` through exec with the plugin's token on the agent's own lease, a quarter turn per call, with the hint that an app may lock its orientation
-- [ ] write tests for both, with and without an emulator
-- [ ] write tests for a refused exec, an exec that ends without an exit event, a non-zero exit code
+### Task 5: Time limit and restart
+- [ ] the deadline of a lease is its `createdAt` plus 60 minutes (constant): release it then; settle the job of a lease that ended by itself, waking nobody
+- [ ] on `activate` adopt own jobs from `ctx.jobs.pending()`: find the lease by `runId`, else send the same request again under the same `Idempotency-Key`; a queue job older than 2 hours is settled as failed; on `onShutdown` stop timers and waits, release nothing, wake nobody
+- [ ] write tests for the time limit: at minute 60, restart at minute 50 and at minute 70, a grant while the server was away, an emulator never picked up
+- [ ] write tests for reload 1 s and 119 s into a wait, restart with a queued, held and closing emulator, gateway restarted or away for a while
+- [ ] write tests with a crash after each step (tracked, sent, granted, woken): no emulator is lost, a wake may repeat only after a crash and never after an orderly reload
 - [ ] run targeted tests - must pass before task 6
 
-### Task 6: Connector, the tunnel
-- [ ] create `connect.mjs` (no imports but `node:`) with a tunnel client for the frames under Technical Details: one WebSocket, a listener on `127.0.0.1` with a free port, one numbered connection per TCP connection
-- [ ] honour flow control both ways: send only within the credit, grant credit after the local socket took the bytes, pause the local socket otherwise; half-close with END, abort with RESET
-- [ ] when the socket drops while the lease lives, reconnect with a growing pause; new local connections wait, old ones are reset; stop on 4001 and 4003
-- [ ] write tests: echo of 20 MB both ways with a slow reader, 20 connections at once, half-close, RESET from either side, frames at the size limit
-- [ ] write tests for REFUSED, a dropped socket, the end of the lease, a revoked key, a malformed frame
+### Task 6: emulator_status and emulator_rotate
+- [ ] add `emulator_status`: the agent's own emulator with the minutes left, or its place in the queue, or neither
+- [ ] add `emulator_rotate`: `adb emu rotate` through exec with the plugin's token on the agent's own lease, a quarter turn per call, with the hint that an app may lock its orientation
+- [ ] write tests for both, with and without an emulator
+- [ ] write tests for a refused exec, a stream that ends without an exit event, a non-zero exit code
 - [ ] run targeted tests - must pass before task 7
 
-### Task 7: Connector, getting adb
+### Task 7: Connector, the tunnel
+- [ ] make `connect.mjs` (no imports but `node:`) export `createTunnel`, `ensureAdb` and `runSession` with the clock, intervals, pins and folders as parameters, so tests need no real minutes; `main()` runs only when the file itself is started, also through a link
+- [ ] write the tunnel client for the frames under Technical Details: one WebSocket and a listener on `127.0.0.1` with a free port. An `adb` server keeps one connection per device, so there is one at a time: a new one resets the one before and takes the next even number; END or RESET from the worker closes the local socket, a closed local socket sends RESET
+- [ ] honour flow control both ways: send only within the credit, grant credit after the local socket took the bytes, pause the local socket otherwise
+- [ ] when the socket drops, reconnect with a growing pause for at most 60 s; `WebSocket` hides the HTTP status, so after a failed upgrade ask `GET /v1/leases/<id>` with the key: 401, 403 and 404 end it, 503 and network errors go on; stop on 4001 and 4003
+- [ ] add the tunnel endpoint to the fake gateway, with frame tests written from the documented bytes
+- [ ] write tests: 20 MB both ways with a slow reader, a second connection replaces the first, frames at the size limit, a dropped socket that comes back
+- [ ] write tests for REFUSED, tunnels switched off for good, a lease that ended while disconnected, a revoked key, a malformed frame
+- [ ] run targeted tests - must pass before task 8
+
+### Task 8: Connector, getting adb
 - [ ] use the `adb` of `PATH` when `adb version` answers within 5 s (a program for another processor does not)
 - [ ] otherwise take the pinned files under Technical Details into `${XDG_CACHE_HOME:-$HOME/.cache}/bridex-emulators/adb-<pin>`: download in parallel, check SHA-256, unpack with `dpkg-deb -x` or `unzip` into a temporary folder beside it, move into place, so parallel runs never see half of it
 - [ ] on another system, or without the unpacking tool, stop with one line that says to put `adb` into `PATH`
 - [ ] write tests with a local file server and small made-up archives: first run, cached run, two at once, wrong hash, an interrupted download, unsupported system
 - [ ] write a test that every pinned entry has an `https:` address with a fixed version or date and a 64-digit hash
-- [ ] run targeted tests - must pass before task 8
-
-### Task 8: Connector, running the agent's command
-- [ ] start an own `adb` server (`nodaemon server start`) on a free port under a shell that ends it when the connector dies, connect to the tunnel, wait until the device answers, set `immersive_mode_confirmations confirmed`
-- [ ] run the command after `--` with `ANDROID_SERIAL`, `ANDROID_ADB_SERVER_PORT` and a folder first in `PATH` whose `adb` passes everything on, except: `start-server`, `kill-server`, `emu kill` do nothing and succeed, `emu rotate` names the tool `emulator_rotate`
-- [ ] renew every 30 s with a TTL of 90 s; when the lease is gone or 90 s passed without a renewal, stop the command and exit 75 with the reason
-- [ ] at the end return the command's exit code (128 + n for a signal); pass SIGINT and SIGTERM on to its process group; then renew once for 10 minutes, or release with `--close`; leave no processes and no temporary files; a failed clean-up never changes the exit code
-- [ ] write tests for exit codes 0, 5 and a signal, SIGTERM to the connector, `--close`, no command given, the `adb` wrapper, a lease that ends in the middle, kill -9 (no renewals and no `adb` server afterwards)
-- [ ] write the macOS sandbox test
 - [ ] run targeted tests - must pass before task 9
 
-### Task 9: The whole path and the live test
-- [ ] write a test of the whole path on the fakes: `emulator_open`, run the returned command in a clean environment, a second command on the same emulator, `emulator_close`
-- [ ] write a test of the whole path through the queue with a restart in the middle
-- [ ] create `test/live/run.mjs`: open through the plugin with a fake `ctx`, install the APK given as an argument, start it, save a screenshot, check `--close`, check that after kill -9 the lease is gone within 100 s; it prints no token or key and always releases what it took
-- [ ] test that the live script stops with a clear line when its variables are missing
+### Task 9: Connector, the adb session
+- [ ] take `EMULATOR_ACCESS` out of the environment before the first child process starts; no child, argument or message gets the key
+- [ ] start an own `adb` server (`nodaemon server start`) on a free port, connect it to the tunnel, wait until the device answers, set `immersive_mode_confirmations confirmed`; when tunnel and device are not ready within 120 s, release the lease and exit 75 with the reason
+- [ ] run the server and the agent's command under a small supervisor that holds a private pipe to the connector and ends both process groups when the pipe closes, so kill -9 leaves nothing behind
+- [ ] put a folder first in `PATH` whose `adb` passes everything on, except: `start-server`, `kill-server` and `emu kill` do nothing and succeed, `emu rotate` names the tool `emulator_rotate`
+- [ ] write tests for the wrapper, the environment of every child, a server that does not start, a device that never answers
+- [ ] write a test that kills the connector with SIGKILL while a command with a child of its own runs: all processes end and the ports close
 - [ ] run targeted tests - must pass before task 10
 
-### Task 10: Verify acceptance criteria
+### Task 10: Connector, the agent's command and the lease
+- [ ] renew to 90 s as the very first action, before getting `adb`, then every 30 s, one renewal at a time and never past the deadline in `EMULATOR_ACCESS`; at the deadline, when the lease is gone, or after 90 s without a renewal, stop the command and exit 75 with the reason
+- [ ] run the command after `--` with `ANDROID_SERIAL` and `ANDROID_ADB_SERVER_PORT`; return its exit code (128 + n for a signal); pass SIGINT and SIGTERM on to its process group
+- [ ] at the end wait for a running renewal, then renew once for 10 minutes, or release with `--close`; leave no processes and no temporary files; a failed clean-up never changes the exit code
+- [ ] write tests for exit codes 0, 5 and a signal, SIGTERM to the connector, `--close`, no command given, a failed last renewal
+- [ ] write tests for a lease that ends in the middle, the deadline, a slow renewal at the end, SIGKILL before and after the first renewal, and that the real intervals are 30 s and 90 s
+- [ ] write the macOS sandbox test: writes denied except HOME and `$TMPDIR`
+- [ ] run targeted tests - must pass before task 11
+
+### Task 11: The whole path and the live test
+- [ ] write a test of the whole path on the fakes: `emulator_open`, run the returned command in a clean environment, a second command on the same emulator, `emulator_close`
+- [ ] create `test/live/run.mjs`: open through the plugin with a fake `ctx` and the local `connect.mjs` served from this computer, install the APK given as an argument, start it, rotate, save a screenshot, check `--close`, check that after SIGKILL the lease is gone within 100 s; it prints no token or key and always releases what it took
+- [ ] test that the live script stops with a clear line when its variables are missing
+- [ ] run targeted tests - must pass before task 12
+
+### Task 12: Verify acceptance criteria
 - [ ] verify all requirements from Overview are implemented
 - [ ] verify that no file holds an internal address, name, token or key, and that `connect.mjs` imports only `node:` modules
-- [ ] verify that the token appears in no answer, log line or error of any test (a check in the fakes that fails the test)
 - [ ] run all Validation Commands, including the full test suite
-- [ ] verify coverage of the plugin and connector modules is 80 % or more (`node --test --experimental-test-coverage`)
 
-### Task 11: [Final] Update documentation
-- [ ] write `README.md`: what it does, the four tools, setup with a token of the gateway and `lease.maxPerRequester`, what an agent token allows and why agents never see it, the live test, release steps (version, tag, commit)
+### Task 13: [Final] Update documentation
+- [ ] write `README.md`: what it does, the four tools, setup with a token of the gateway and `lease.maxPerRequester`, what an agent token allows and why agents never see it, the time limit and what it does not stop, the live test, release steps (version, commit)
 
 ## Technical Details
 
-**Plugin context used**: `ctx.config`, `ctx.log`, `ctx.z`, `ctx.registerTool({ name, description, schema, handler(args, call) })` with `call = { workspace, agent, runId, sessionKey, taskId }`, `ctx.registerCheck`, `ctx.needsConfig`, `ctx.reportProblem`, `ctx.onShutdown`, `ctx.wakeAgent({ workspace, agent, key, prompt, sessionKey })`, `ctx.withdrawWake({ workspace, agent, key })`, `ctx.jobs.track({ workspace, agent, taskId, sessionKey, runId, externalId, model, label })` → id, `ctx.jobs.settle(id, { status, result | error })`, `ctx.jobs.pending()`. Nothing else, so older instances work. A tool call may take up to about 170 s.
+**Plugin context used**: `ctx.config`, `ctx.log`, `ctx.z`, `ctx.registerTool({ name, description, schema, handler(args, call) })` with `call = { workspace, agent, runId, sessionKey, taskId }`, `ctx.registerCheck`, `ctx.needsConfig`, `ctx.onShutdown`, `ctx.wakeAgent({ workspace, agent, key, prompt, sessionKey })`, `ctx.withdrawWake({ workspace, agent, key })`, `ctx.jobs.track({ workspace, agent, taskId, sessionKey, runId, externalId, model, label })` → id, `ctx.jobs.settle(id, { status, result | error })`, `ctx.jobs.pending()`. Nothing else, so older instances work. A tool call may take up to about 170 s.
 
-**Jobs**: label `emulators: queue` with `externalId` = request id, and `emulators: lease` with `externalId` = request id as well; the lease is found by its `requestId`. A crash between two steps may repeat a step, never lose an emulator.
+**Jobs**: labels `emulators: queue <android>`, `emulators: lease <android>`, `emulators: closing`, all with `externalId` = the plugin's id `bx-<uuid>`, which is also the lease's `runId` and the request's `Idempotency-Key`. The queue job is tracked before the request is sent. Order on a grant: track the lease job, wake, settle the queue job. A crash between two steps may repeat a wake, never lose an emulator. `ctx.wakeAgent` merges a repeated key only while the earlier wake is pending.
 
 **Gateway calls** (`Authorization: Bearer <token>`):
 
 | Call | Notes |
 |---|---|
-| `POST /v1/lease-requests` | `{"platform":"android","os":"34","ttlMs":600000,"label":"ws/agent"}`, header `Idempotency-Key`; 201 `{"request":{"id","state","queuePosition"?,"lease"?,"error"?}}` |
+| `POST /v1/lease-requests` | `{"platform":"android","os":"34","ttlMs":600000,"runId":"bx-…","label":"ws/agent"}`, header `Idempotency-Key`; the same key returns the stored request until 10 minutes after it finished; 201 `{"request":{"id","state","queuePosition"?,"lease"?,"error"?}}` |
 | `GET /v1/lease-requests/<id>?wait=60` | returns on a change of state or after 60 s; states `queued`, `downloading`, `reclaiming`, `provisioning`, `booting`, `granted`, `failed`, `cancelled` |
-| `DELETE /v1/lease-requests/<id>` | 204; 409 `REQUEST_NOT_CANCELLABLE` once granted or started |
-| `GET /v1/leases` | own leases with `id`, `requestId`, `os`, `expiresAt` |
+| `DELETE /v1/lease-requests/<id>` | 204; 409 `REQUEST_NOT_CANCELLABLE` once granted, and also once the device is being prepared, when there is no lease yet |
+| `GET /v1/leases` | leases of the whole instance: `id`, `runId`, `label`, `ttlMs`; not `createdAt` or `os` |
+| `GET /v1/leases/<id>` | `{"lease":{"id","runId","os","createdAt","expiresAt","ttlMs"}}`; allowed with the handover key. `requestId` is lost when the gateway restarts, do not use it |
 | `POST /v1/leases/<id>/renew` | `{"ttlMs":90000}`; allowed with the handover key |
 | `DELETE /v1/leases/<id>` | 202; allowed with the handover key |
 | `POST /v1/leases/<id>/handovers` | 201 `{"secret":"slk_…"}`, shown once, may be made again |
 | `POST /v1/leases/<id>/exec` | `{"tool":"adb","args":["emu","rotate"]}`; server-sent events `output`, then `exit {"exitCode"}` or `error`; 403 with the handover key |
-| `GET /v1/identity`, `GET /v1/catalog?platform=android`, `GET /v1/status` | for the check and the status |
+| `GET /v1/identity`, `GET /v1/catalog?platform=android` | for the check and the list of versions |
 
-Errors: `{"error":{"code","message"}}`: 401 `UNAUTHENTICATED`, 403 `FORBIDDEN`, 404 `UNKNOWN_LEASE`, 409 `REQUESTER_ALREADY_LEASED`, 422 `UNKNOWN_MODEL` / `RUNTIME_MISSING`, 503 `NO_CAPACITY` / `WORKER_UNREACHABLE` (the lease is still valid, retry). A lease id contains a dot and is passed back as it came.
+A body without `Content-Type: application/json` gets 415. Errors: `{"error":{"code","message"}}`: 401 `UNAUTHENTICATED`, 403 `FORBIDDEN`, 404 `UNKNOWN_LEASE`, 409 `REQUESTER_ALREADY_LEASED` / `IDEMPOTENCY_CONFLICT` / `EXEC_LEASE_ENDED`, 422 `UNKNOWN_MODEL` / `RUNTIME_MISSING` / `PASSTHROUGH_REFUSED`, 503 `NO_CAPACITY` / `WORKER_UNREACHABLE` (the lease is still valid, retry). A lease id contains a dot and is passed back as it came.
 
 **Tunnel**: WebSocket `GET /v1/leases/<id>/tunnel` with the key. One binary message per frame: tag byte, 4-byte big-endian connection number, payload; 65541 bytes at most.
 
@@ -176,12 +216,12 @@ Errors: `{"error":{"code","message"}}`: 401 `UNAUTHENTICATED`, 403 `FORBIDDEN`, 
 | `0x02` | OPEN | client | `{"kind":"emulator","emulatorPort":"adb"}`, even connection numbers, each above the last; DATA may follow at once |
 | `0x03` | DATA | both | up to 65536 bytes |
 | `0x04` | CREDIT | both | 4-byte count of further bytes the reader accepts |
-| `0x05` | END | both | closes one direction |
+| `0x05` | END | both | no more bytes from this side |
 | `0x06` | RESET | both | closes the connection; from the worker `{reason}` |
 
-Each direction starts with a window of 262144 bytes; at most 256 connections. Close codes: 4001 the lease or key ended, 4003 refused or revoked, 1001 the gateway stopped, 1011 the lease's worker stopped answering.
+Each direction starts with a window of 262144 bytes. Close codes: 4001 the lease or key ended, 4003 refused or revoked, 1001 the gateway stopped, 1011 the lease's worker stopped answering.
 
-**Connect command**: `connect.mjs` is fetched with `curl` from `https://raw.githubusercontent.com/<owner>/<repo>/<commit>/connect.mjs` into `${XDG_CACHE_HOME:-$HOME/.cache}/bridex-emulators/connect-<first 12 digits of its SHA-256>.mjs`, checked against the full SHA-256 that the plugin takes from its own copy, moved into place and started as `EMULATOR_ACCESS='<base64url JSON: url, lease, key>' node <file> [--close] -- <command>`. The answer shows it with `bash check.sh` as the command.
+**Connect command**: `connect.mjs` is fetched with `curl` from `https://raw.githubusercontent.com/<owner>/<repo>/<commit>/connect.mjs` into `${XDG_CACHE_HOME:-$HOME/.cache}/bridex-emulators/connect-<first 12 digits of its SHA-256>.mjs`, checked against the full SHA-256 that the plugin takes from its own copy, before every start and not only after the download, and started as `EMULATOR_ACCESS='<base64url JSON: url, lease, key, until>' node <file> [--close] -- <command>`. The cache folder has mode 700. `until` is the lease's deadline, so the 60 minutes hold while the server is away. The answer shows the command with `bash check.sh`.
 
 **Pinned adb** (addresses and hashes of the main files checked on 2026-12-31, the rest taken from Debian's package index; Debian files from `https://snapshot.debian.org/archive/debian/20261215T000000Z/`):
 
@@ -210,6 +250,7 @@ In a Debian address `+` is written `%2B` when a server asks for it. Libraries li
 ## Post-Completion
 *No checkboxes, done by the operator with a separate approval for each step*
 
+- The 60 minutes bind the plugin and the connector. An agent that renews with its key by hand could go on while the server is down; only the gateway could forbid that.
 - Raise `lease.maxPerRequester` on the gateway before two agents of one instance use the pool.
 - Live test with a temporary token from a Linux ARM64 container and from a sandboxed macOS shell; revoke the token afterwards.
 - Install on one instance, then the others; offer the plugin to the public catalog.
