@@ -148,12 +148,12 @@
 - [x] run targeted tests - must pass before task 8
 
 ### Task 8: Connector, getting adb
-- [ ] use the `adb` of `PATH` when `adb version` answers within 5 s (a program for another processor does not)
-- [ ] otherwise take the pinned files under Technical Details into `${XDG_CACHE_HOME:-$HOME/.cache}/bridex-emulators/adb-<pin>`: download in parallel, check SHA-256, unpack with `dpkg-deb -x` or `unzip` into a temporary folder beside it, move into place, so parallel runs never see half of it
-- [ ] on another system, or without the unpacking tool, stop with one line that says to put `adb` into `PATH`
-- [ ] write tests with a local file server and small made-up archives: first run, cached run, two at once, wrong hash, an interrupted download, unsupported system
-- [ ] write a test that every pinned entry has an `https:` address with a fixed version or date and a 64-digit hash
-- [ ] run targeted tests - must pass before task 9
+- [x] use the `adb` of `PATH` when `adb version` answers within 5 s (a program for another processor does not)
+- [x] otherwise take the pinned files under Technical Details into `${XDG_CACHE_HOME:-$HOME/.cache}/bridex-emulators/adb-<pin>`: download in parallel, check SHA-256, unpack with `dpkg-deb -x` or `unzip` into a temporary folder beside it, move into place, so parallel runs never see half of it
+- [x] on another system, or without the unpacking tool, stop with one line that says to put `adb` into `PATH`
+- [x] write tests with a local file server and small made-up archives: first run, cached run, two at once, wrong hash, an interrupted download, unsupported system
+- [x] write a test that every pinned entry has an `https:` address with a fixed version or date and a 64-digit hash
+- [x] run targeted tests - must pass before task 9
 
 ### Task 9: Connector, the adb session
 - [ ] take `EMULATOR_ACCESS` out of the environment before the first child process starts; no child, argument or message gets the key
@@ -253,7 +253,7 @@ Each direction starts with a window of 262144 bytes. Close codes: 4001 the lease
 | | `pool/main/libu/libusb-1.0/libusb-1.0-0_1.0.26-1_amd64.deb` | `0a8a6c4a7d944538f2820cbde2a313f2fe6f94c21ffece9e6f372fc2ab8072e1` |
 | macOS | `https://dl.google.com/android/repository/platform-tools_r37.0.4-darwin.zip` | `afc79bd65189cd57bbd55ee86cecbf5ceac7df986eb44c089fe20b2797112045` |
 
-In a Debian address `+` is written `%2B` when a server asks for it. Libraries lie in `usr/lib/<arch>-linux-gnu` and its `android` folder, `adb` in `usr/lib/android-sdk/platform-tools`; the library path is set only for `adb`, never for the agent's command.
+In a Debian address `+` is written `%2B` when a server asks for it. Libraries lie in `usr/lib/<arch>-linux-gnu` and its `android` folder, `adb` in `usr/lib/android-sdk/platform-tools`; the library path is set only for `adb`, never for the agent's command: `ensureAdb` returns `{ path, env }`, `env` being what `adb` alone needs. Checked in Task 8 with all pinned files: they download and `adb version` answers on macOS ARM64 and, as an unprivileged user in `node:22-bookworm-slim`, on Linux ARM64 and x86-64.
 
 ## Post-Completion
 *No checkboxes, done by the operator with a separate approval for each step*

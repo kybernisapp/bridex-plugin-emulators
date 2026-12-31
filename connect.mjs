@@ -3,8 +3,13 @@
  * its command. The connect command (command.mjs) downloads this one file, so it
  * may import `node:` modules only.
  */
-import { realpathSync } from "node:fs";
+import { execFile } from "node:child_process";
+import { createHash } from "node:crypto";
+import { accessSync, constants, realpathSync, statSync } from "node:fs";
+import { chmod, lstat, mkdir, mkdtemp, readdir, rename, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:net";
+import { homedir } from "node:os";
+import { basename, delimiter, isAbsolute, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 /** Time as the parts below use it; the tests pass their own. */
@@ -330,14 +335,217 @@ export async function createTunnel({ url, lease, key, clock = SYSTEM_CLOCK, time
   };
 }
 
-// -- adb and the session ----------------------------------------------------
+// -- adb --------------------------------------------------------------------
+
+const DEBIAN = "https://snapshot.debian.org/archive/debian/20261215T000000Z/";
+
+/** Debian packages: `adb` and the libraries a plain image lacks. */
+const debian = (triplet, files) => ({
+  files: files.map(([path, sha256]) => ({ url: DEBIAN + path.replaceAll("+", "%2B"), sha256 })),
+  tool: "dpkg-deb",
+  unpack: (archive, dir) => ["-x", archive, dir],
+  adb: "usr/lib/android-sdk/platform-tools/adb",
+  libraries: [`usr/lib/${triplet}/android`, `usr/lib/${triplet}`],
+});
+
+const MACOS = {
+  files: [
+    {
+      url: "https://dl.google.com/android/repository/platform-tools_r37.0.4-darwin.zip",
+      sha256: "afc79bd65189cd57bbd55ee86cecbf5ceac7df986eb44c089fe20b2797112045",
+    },
+  ],
+  tool: "unzip",
+  unpack: (archive, dir) => ["-q", archive, "platform-tools/adb", "-d", dir],
+  adb: "platform-tools/adb",
+  libraries: [],
+};
+
+/** What to download where `PATH` has no `adb` that runs, by platform and processor. */
+export const ADB_PINS = {
+  "linux-arm64": debian("aarch64-linux-gnu", [
+    ["pool/main/a/android-platform-tools/adb_29.0.6-28_arm64.deb", "878e7c045cc921acefb7634fda4d6042eec5c7a69b7fb62cb89d23979030daf1"],
+    ["pool/main/a/android-platform-tools/android-liblog_29.0.6-28_arm64.deb", "d21c4868a3118dd24feb5b7f82b7e1eaaf3c85544a1f26cd94fb0f9d9def9108"],
+    ["pool/main/a/android-platform-tools/android-libbase_29.0.6-28_arm64.deb", "cae49d095f25ab9fbadf2c062123885e87ac5bf861e2ab415510e5b60575decd"],
+    ["pool/main/a/android-platform-tools/android-libcutils_29.0.6-28_arm64.deb", "ac1565d9f4b4c1c8a3e50d577e785086856c8928089e0bb857adb9a5c52e4839"],
+    ["pool/main/a/android-platform-external-boringssl/android-libboringssl_13.0.0+r24-2_arm64.deb", "b7604d234939abbd7bf4eecd3f857dfbe018bf62c60c50690fb09abb762503fc"],
+    ["pool/main/libb/libbsd/libbsd0_0.11.7-2_arm64.deb", "ef00f132ddd268ee67d756998723ee18543db27ab34930c0a9f1cff75cf55382"],
+    ["pool/main/libm/libmd/libmd0_1.0.4-2_arm64.deb", "99a8c7dd591fae9fb37d8bf8dfdffa850e207fa405b3198c5b24711a5f972381"],
+    ["pool/main/libu/libusb-1.0/libusb-1.0-0_1.0.26-1_arm64.deb", "e0648086b231c9204514d31480d517cb1b51e301ac39e69335a67d01ec785608"],
+  ]),
+  "linux-x64": debian("x86_64-linux-gnu", [
+    ["pool/main/a/android-platform-tools/adb_29.0.6-28_amd64.deb", "a12693b0fab2edd8389017ce4589f59d11770dcdb585f090f3eff26f4a7d2dbc"],
+    ["pool/main/a/android-platform-tools/android-liblog_29.0.6-28_amd64.deb", "d495761ec2dc87070f6ac75c771d221d05e2be387cbaeab7e7c7fcd740ce4ce2"],
+    ["pool/main/a/android-platform-tools/android-libbase_29.0.6-28_amd64.deb", "c651582c9beb229b6a4581eef5d03796293aa2da3b602eafc5427b198060819f"],
+    ["pool/main/a/android-platform-tools/android-libcutils_29.0.6-28_amd64.deb", "12ac0a99beb683269d77af09bf80ddd7b8c428fda442c05070ea3ff50429718c"],
+    ["pool/main/a/android-platform-external-boringssl/android-libboringssl_13.0.0+r24-2_amd64.deb", "638b90834022a5dfe46c13778481d1d22b9b54eabee26a7bddf83253c14c009b"],
+    ["pool/main/libb/libbsd/libbsd0_0.11.7-2_amd64.deb", "bb31cc8b40f962a85b2cec970f7f79cc704a1ae4bad24257a822055404b2c60b"],
+    ["pool/main/libm/libmd/libmd0_1.0.4-2_amd64.deb", "03539fd30c509e27101d13a56e52eda9062bdf1aefe337c07ab56def25a13eab"],
+    ["pool/main/libu/libusb-1.0/libusb-1.0-0_1.0.26-1_amd64.deb", "0a8a6c4a7d944538f2820cbde2a313f2fe6f94c21ffece9e6f372fc2ab8072e1"],
+  ]),
+  "darwin-arm64": MACOS,
+  "darwin-x64": MACOS,
+};
+
+export const ADB_TIMES = {
+  /** until `adb version` has answered */
+  answerMs: 5_000,
+  /** one attempt at one file */
+  downloadMs: 120_000,
+  /** before a failed download is tried again */
+  pauseMs: 1_000,
+  /** one archive */
+  unpackMs: 60_000,
+  /** a temporary folder this old was left behind by a run that was killed */
+  leftoverMs: 60 * 60_000,
+};
+const DOWNLOAD_ATTEMPTS = 3;
+const UNFINISHED = "adb-new-";
+const USE_PATH = "Put adb (Android platform-tools) into PATH.";
+
+/** Run a program; gives its output, or null when it fails or takes too long. */
+const output = (file, args, { env, timeout }) =>
+  new Promise((resolve) => {
+    execFile(file, args, { env, timeout, killSignal: "SIGKILL" }, (error, stdout) => resolve(error ? null : stdout));
+  });
+
+/** The programs of that name in `PATH`, in its order. */
+function inPath(name, env) {
+  const files = (env.PATH ?? "").split(delimiter).filter(isAbsolute).map((dir) => join(dir, name));
+  return files.filter((file) => {
+    try {
+      accessSync(file, constants.X_OK);
+      return statSync(file).isFile();
+    } catch {
+      return false;
+    }
+  });
+}
+
+/** One pinned file, or an error with a text of its own. */
+async function download({ url, sha256 }, { signal, clock, downloadMs, pauseMs }) {
+  const name = basename(new URL(url).pathname);
+  let bytes;
+  for (let attempt = 1; !bytes; attempt++) {
+    try {
+      const answer = await fetch(url, { signal: AbortSignal.any([signal, AbortSignal.timeout(downloadMs)]) });
+      if (!answer.ok) throw new Error(`HTTP ${answer.status}`);
+      bytes = Buffer.from(await answer.arrayBuffer());
+    } catch {
+      if (signal.aborted || attempt === DOWNLOAD_ATTEMPTS) throw new Error(`Cannot download adb (${name}). ${USE_PATH}`);
+      await new Promise((resolve) => clock.setTimeout(resolve, pauseMs));
+    }
+  }
+  if (createHash("sha256").update(bytes).digest("hex") !== sha256) {
+    throw new Error(`The downloaded ${name} has a wrong SHA-256. ${USE_PATH}`);
+  }
+  return bytes;
+}
+
+/** The connector's folder in the user's cache; for this user only. */
+async function cacheFolder(env) {
+  const dir = join(env.XDG_CACHE_HOME || join(env.HOME || homedir(), ".cache"), "bridex-emulators");
+  try {
+    await mkdir(dir, { recursive: true, mode: 0o700 });
+    if (!(await lstat(dir)).isDirectory()) throw new Error("not a folder");
+    await chmod(dir, 0o700);
+  } catch {
+    throw new Error(`Cannot use the folder ${dir}. ${USE_PATH}`);
+  }
+  return dir;
+}
+
+async function removeLeftovers(cache, before) {
+  for (const name of await readdir(cache)) {
+    if (!name.startsWith(UNFINISHED)) continue;
+    const path = join(cache, name);
+    const info = await lstat(path).catch(() => null); // another run may have removed it
+    if (info && info.mtimeMs < before) await rm(path, { recursive: true, force: true });
+  }
+}
+
+/**
+ * An `adb` that runs here: the one of `PATH`, else the pinned one from the
+ * cache, which is filled first when needed.
+ *
+ * @param {object} [options]
+ * @param {NodeJS.ProcessEnv} [options.env] for `PATH`, the cache folder and the programs started here
+ * @param {string} [options.system] `<platform>-<processor>` as Node names them
+ * @param {typeof ADB_PINS} [options.pins]
+ * @param {typeof SYSTEM_CLOCK} [options.clock]
+ * @param {Partial<typeof ADB_TIMES>} [options.times]
+ * @returns {Promise<{ path: string, env: Record<string, string> }>} `env`: what
+ *   this `adb` needs in its environment; not for the agent's command
+ */
+export async function ensureAdb({
+  env = process.env,
+  system = `${process.platform}-${process.arch}`,
+  pins = ADB_PINS,
+  clock = SYSTEM_CLOCK,
+  times = {},
+} = {}) {
+  const { answerMs, downloadMs, pauseMs, unpackMs, leftoverMs } = { ...ADB_TIMES, ...times };
+  const answers = async (adb) => {
+    const text = await output(adb.path, ["version"], { env: { ...env, ...adb.env }, timeout: answerMs });
+    return text?.includes("Android Debug Bridge") ?? false;
+  };
+
+  for (const path of inPath("adb", env)) {
+    const adb = { path, env: {} };
+    if (await answers(adb)) return adb;
+  }
+
+  const pin = Object.hasOwn(pins, system) ? pins[system] : null;
+  if (!pin) throw new Error(`There is no adb for this system (${system}) to download. ${USE_PATH}`);
+
+  const at = (dir) => ({
+    path: join(dir, pin.adb),
+    env: pin.libraries.length ? { LD_LIBRARY_PATH: pin.libraries.map((path) => join(dir, path)).join(delimiter) } : {},
+  });
+  const cache = await cacheFolder(env);
+  const id = createHash("sha256").update(pin.files.map((file) => file.sha256).join()).digest("hex").slice(0, 12);
+  const home = join(cache, `adb-${id}`);
+  if (await answers(at(home))) return at(home);
+
+  const [tool] = inPath(pin.tool, env);
+  if (!tool) throw new Error(`There is no adb here, and no ${pin.tool} to unpack one. ${USE_PATH}`);
+
+  const stop = new AbortController();
+  let temporary;
+  try {
+    await removeLeftovers(cache, clock.now() - leftoverMs);
+    temporary = await mkdtemp(join(cache, UNFINISHED));
+    const fresh = join(temporary, "adb");
+    await mkdir(fresh);
+    const contents = await Promise.all(pin.files.map((file) => download(file, { signal: stop.signal, clock, downloadMs, pauseMs })));
+    for (const [i, bytes] of contents.entries()) {
+      const archive = join(temporary, `archive-${i}`);
+      await writeFile(archive, bytes);
+      if ((await output(tool, pin.unpack(archive, fresh), { env, timeout: unpackMs })) === null) {
+        throw new Error(`${pin.tool} cannot unpack the downloaded adb. ${USE_PATH}`);
+      }
+    }
+    if (!(await answers(at(fresh)))) throw new Error(`The downloaded adb does not run on this system. ${USE_PATH}`);
+
+    // a folder with something in it is never replaced by a rename
+    const moved = () => rename(fresh, home).then(() => true, () => false);
+    if (!(await moved()) && !(await answers(at(home)))) {
+      await rename(home, join(temporary, "broken")).catch(() => {}); // another run may have done it
+      if (!(await moved()) && !(await answers(at(home)))) throw new Error(`Cannot write to ${home}. ${USE_PATH}`);
+    }
+    return at(home);
+  } catch (e) {
+    if (e.code) throw new Error(`Cannot write to ${cache} (${e.code}). ${USE_PATH}`);
+    throw e;
+  } finally {
+    stop.abort(); // the other downloads, when one has failed
+    if (temporary) await rm(temporary, { recursive: true, force: true }).catch(() => {});
+  }
+}
+
+// -- the session ------------------------------------------------------------
 
 const NOT_YET = "The emulator connector is not part of this version of the plugin yet.";
-
-/** Path of an `adb` that runs here. */
-export async function ensureAdb() {
-  throw new Error(NOT_YET);
-}
 
 /** Run the agent's command with its emulator; gives the exit code. */
 export async function runSession() {
