@@ -35,14 +35,20 @@ agent ── emulator_open ──> plugin (Bridex server) ── agent token ─
 An agent has one emulator at a time. Its command ends in `-- bash check.sh`,
 which the agent replaces by its own command. `--close` before that `--` gives the
 emulator back as soon as the command ends; it is the right form for a background
-job. The exit code is that of the agent's command; 75 means that the emulator was
-not reached or was lost.
+job. What the command leaves running in the background ends with it.
+
+The exit code is that of the agent's command, 128 + n when a signal ended it, 126
+or 127 when it could not be started. Two codes are the connector's own: 75 means
+that the emulator was not reached or was lost, or that this computer lacks
+something the connector needs; 64 means a wrong command line or damaged access
+data. One line on stderr says why.
 
 ## Setup
 
-You need a Simlock gateway (built for version 0.13.0) with at least one computer
-that runs Android emulators, at an `https://` address that both the Bridex server
-and the agents can reach.
+You need Bridex 0.1.1296 or newer (the plugin uses `ctx.withdrawWake`) and a
+Simlock gateway (built for version 0.13.0) with at least one computer that runs
+Android emulators, at an `https://` address that both the Bridex server and the
+agents can reach.
 
 1. **Make a token** on the gateway, one for each Bridex instance, with the role
    `agent`. The secret is shown once. A token without `--expires-in` never expires.
@@ -53,16 +59,18 @@ and the agents can reach.
 
 2. **Raise `lease.maxPerRequester`** on the gateway. To the gateway a whole Bridex
    instance is one requester, and the default is 1: one emulator for all its
-   agents together. Set it to the number of emulators one instance may have at
-   the same time. It holds for every requester of the gateway.
+   agents together. A waiting request counts too, so set it at least one higher
+   than the number of emulators in the pool: only below the limit is an agent
+   queued and woken. A lower number is a hard limit for one instance. It holds for
+   every requester of the gateway. For a pool of 4 emulators:
 
    ```sh
-   simlock --gateway config set lease.maxPerRequester 4
+   simlock --gateway config set lease.maxPerRequester 5
    simlock --gateway daemon stop
    simlock --gateway daemon start
    ```
 
-   The new value holds after the restart. An agent above the limit is told to try
+   The new value holds after the restart. An agent at the limit is told to try
    again in a few minutes; it is not queued.
 
 3. **Install the plugin** from the catalog (Settings → Plugins → Catalog) or from
@@ -87,12 +95,16 @@ and the agents can reach.
 ### What the agent's computer needs
 
 - Node 22 or newer, `curl`, and `sha256sum` or `shasum`.
-- HTTPS access to the gateway and to `raw.githubusercontent.com`.
+- Direct HTTPS and WebSocket (`wss://`) access to the gateway, and HTTPS access to
+  `raw.githubusercontent.com`. The connector sets up no proxy: with `HTTPS_PROXY`
+  alone `curl` may work and the connector not.
+- Permission to listen on ports of `127.0.0.1` and to connect to them.
 - `adb`. When `PATH` has none that runs, the connector downloads a pinned one and
   checks its SHA-256: on Linux (ARM64, x86-64) from `snapshot.debian.org`, unpacked
   with `dpkg-deb`; on macOS from `dl.google.com`, unpacked with `unzip`.
 - A writable `${XDG_CACHE_HOME:-$HOME/.cache}`: the connector and `adb` are kept
   there in `bridex-emulators`.
+- A writable temporary folder (`$TMPDIR`) from which programs may be started.
 
 ### Waiting for an emulator
 
@@ -128,6 +140,8 @@ Emulators that are in use then lose their keys.
 |---|---|
 | From `emulator_open` to the first command | 10 minutes |
 | Between two commands | 10 minutes |
+| Until the emulator answers, when a command starts | 2 minutes, then it goes back |
+| Without a connection to the emulator while a command runs | 60 seconds, then the command is stopped with 75 |
 | After the connector was killed or lost the network | 90 seconds |
 | With one emulator in all | 60 minutes |
 
@@ -155,7 +169,7 @@ Plain ES modules for Node 22, no build step, no runtime dependencies.
 npm ci
 npm test              # against a fake gateway, needs no network
 npm run check         # syntax of all files
-npm run coverage      # the tests, and at least 80 % of the lines
+npm run coverage      # the tests, and at least 80 % of the lines; needs Node 22.8
 ```
 
 ### Live test
@@ -186,14 +200,16 @@ or commit messages.
 
 1. Raise the version in `plugin.yaml` and `package.json`; a test compares them.
    `npm version --no-git-tag-version <version>` changes `package.json` and
-   `package-lock.json`, `plugin.yaml` is changed by hand. Instances find updates
-   by the version.
+   `package-lock.json`, `plugin.yaml` is changed by hand. People see the version;
+   instances find an update by the commit in the catalog.
 2. Run `npm ci`, `npm run check`, `npm run coverage` and the live test.
 3. Commit, and push to the public repository. The commit must be there before
    anyone installs it: agents download `connect.mjs` at exactly this commit.
 4. Put the new `version` and the full 40-digit `commit` into the plugin's entry in
-   the catalog. An instance that installed from the address runs
-   `plugin_admin install_git` again.
+   the catalog, with `min_bridex: 0.1.1296`; raise that when the plugin starts to
+   use a newer part of `ctx`. An instance takes the new commit at its next start or
+   when someone updates the plugin in Settings → Plugins. One that installed from
+   the address runs `plugin_admin install_git` again.
 
 Never remove a released commit from the public repository, for example by a force
 push: instances that have it installed would hand out a command that cannot

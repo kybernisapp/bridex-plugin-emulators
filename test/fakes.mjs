@@ -450,6 +450,11 @@ export async function createFakeGateway({ guard, clock = createClock(), devices 
       keys.delete(key);
       for (const tunnel of gateway.tunnels) if (tunnel.key === key) tunnel.ws.close(4003);
     },
+    /**
+     * true: the gateway has just started and the emulators' computer has not
+     * reported yet. Reads and keys find no lease; calls for the computer say 503.
+     */
+    rebuilding: false,
     /** What exec does: `{ exitCode, output }`, or `{ chunks }` with the raw pieces of the stream. */
     onExec: () => ({ exitCode: 0, output: [["stdout", "OK\n"]] }),
     /**
@@ -599,8 +604,10 @@ export async function createFakeGateway({ guard, clock = createClock(), devices 
     return [204];
   }
 
-  function leaseOf(id) {
-    const lease = leases.get(id);
+  /** `read`: from what the gateway knows itself, without the emulator's computer */
+  function leaseOf(id, { read = false } = {}) {
+    if (gateway.rebuilding && !read) throw new Refusal(503, "WORKER_UNREACHABLE");
+    const lease = gateway.rebuilding ? undefined : leases.get(id);
     if (!lease) throw new Refusal(404, "UNKNOWN_LEASE", `Unknown lease: ${id}`);
     return lease;
   }
@@ -619,7 +626,7 @@ export async function createFakeGateway({ guard, clock = createClock(), devices 
   }
 
   function handover({ id, scope }) {
-    leaseOf(id);
+    leaseOf(id, { read: true });
     if (scope) throw new Refusal(403, "FORBIDDEN");
     const secret = `slk_${randomBytes(18).toString("base64url")}`;
     guard.deviceKey(secret);
@@ -643,8 +650,8 @@ export async function createFakeGateway({ guard, clock = createClock(), devices 
     ["POST", /^\/v1\/lease-requests$/, requestLease],
     ["GET", /^\/v1\/lease-requests\/([^/]+)$/, waitRequest],
     ["DELETE", /^\/v1\/lease-requests\/([^/]+)$/, cancelRequest],
-    ["GET", /^\/v1\/leases$/, ({ scope }) => [200, { leases: [...leases.values()].filter((l) => !scope || l.id === scope).map(({ id, runId, label, ttlMs }) => ({ id, runId, label, ttlMs })) }]],
-    ["GET", ONE_LEASE, ({ id }) => [200, { lease: leaseView(leaseOf(id)) }]],
+    ["GET", /^\/v1\/leases$/, ({ scope }) => [200, { leases: [...(gateway.rebuilding ? [] : leases.values())].filter((l) => !scope || l.id === scope).map(({ id, runId, label, ttlMs }) => ({ id, runId, label, ttlMs })) }]],
+    ["GET", ONE_LEASE, ({ id }) => [200, { lease: leaseView(leaseOf(id, { read: true })) }]],
     ["DELETE", ONE_LEASE, release],
     ["POST", /^\/v1\/leases\/([^/]+)\/renew$/, renew],
     ["POST", /^\/v1\/leases\/([^/]+)\/handovers$/, handover],
@@ -656,7 +663,7 @@ export async function createFakeGateway({ guard, clock = createClock(), devices 
   /** Who calls, by its bearer token. */
   function caller(headers) {
     const given = /^Bearer (.+)$/.exec(headers.authorization ?? "")?.[1];
-    const scope = keys.get(given);
+    const scope = gateway.rebuilding ? undefined : keys.get(given);
     return { given, scope, as: given === token ? "pool" : scope ? "key" : "nobody" };
   }
 

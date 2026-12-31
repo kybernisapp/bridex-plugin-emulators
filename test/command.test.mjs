@@ -156,6 +156,25 @@ describe("the connect command", () => {
   });
 });
 
+describe("a computer without a fitting Node", () => {
+  test("an old one: 75 and what is needed, not the exit code of a check that never ran", async (t) => {
+    const { run, stopped, root, files } = await setup(t);
+    const bin = join(root, "bin");
+    mkdirSync(bin);
+    // the real program with an older version number
+    writeFileSync(join(bin, "old.cjs"), 'Object.defineProperty(process.versions, "node", { value: "20.19.0" });\n');
+    writeFileSync(join(bin, "node"), `#!/bin/sh\nexec "${process.execPath}" -r "${bin}/old.cjs" "$@"\n`, { mode: 0o755 });
+    stopped(await run(undefined, { env: { PATH: `${bin}:${process.env.PATH}` } }), /^emulator: Node 22 or newer is needed\n$/);
+    assert.equal(files.requests, 0);
+  });
+
+  test("none at all", async (t) => {
+    if (["/usr/bin/node", "/bin/node"].some(existsSync)) return t.skip("there is a node beside the shell's tools");
+    const { run, stopped } = await setup(t);
+    stopped(await run(undefined, { env: { PATH: "/usr/bin:/bin" } }), /Node 22 or newer is needed/);
+  });
+});
+
 describe("a connector that is not the right one", () => {
   test("a download with a wrong hash is not started and not kept", async (t) => {
     const { run, stopped, files, cache } = await setup(t);

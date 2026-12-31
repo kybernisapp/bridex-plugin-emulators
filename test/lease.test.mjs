@@ -126,6 +126,60 @@ describe("keeping the lease", () => {
     await keeper.end();
   });
 
+  test("a gateway that has just started does not know the lease for a while: it is kept", async (t) => {
+    const { clock, start, asked, reason, gateway, keptFor } = await keeping(t);
+    const keeper = start();
+    await keeper.first;
+    gateway.rebuilding = true;
+    await clock.advance(30_000);
+    await asked(2);
+    assert.equal(reason(), null);
+    gateway.rebuilding = false;
+    await clock.advance(30_000);
+    await asked(3);
+    await clock.advance(80_000);
+    assert.equal(reason(), null);
+    assert.equal(await keeper.end(), true);
+    assert.equal(keptFor(), 600_000);
+  });
+
+  test("a lease that stays unknown until it must have ended is gone, not out of reach", async (t) => {
+    const { clock, start, asked, reason, gateway, access } = await keeping(t);
+    const keeper = start();
+    await keeper.first;
+    gateway.endLease(access.lease);
+    for (const count of [2, 3]) {
+      await clock.advance(30_000);
+      await asked(count);
+    }
+    assert.equal(reason(), null);
+    await clock.advance(30_000);
+    assert.equal(reason(), GONE);
+    assert.equal(await keeper.end({ release: true }), false);
+    assert.ok(!gateway.calls.some(({ method }) => method === "DELETE"));
+  });
+
+  test("a key that may not renew is lost at once", async (t) => {
+    const { clock, start, asked, reason, gateway } = await keeping(t);
+    const keeper = start();
+    await keeper.first;
+    gateway.fault("POST", RENEW, { status: 403, body: { error: { code: "FORBIDDEN" } } });
+    await clock.advance(30_000);
+    await asked(2);
+    assert.equal(reason(), GONE);
+    await keeper.end();
+  });
+
+  test("a redirect to a page that answers 200 is no renewal", async (t) => {
+    const { start, gateway } = await keeping(t);
+    gateway.fault("POST", RENEW, { status: 302, body: "", headers: { Location: `${gateway.url}/sign-in` } }, 9);
+    gateway.fault("GET", /sign-in/, { status: 200, body: "<html>" }, 9);
+    const keeper = start();
+    await keeper.first;
+    assert.equal(await keeper.end(), false);
+    assert.ok(!gateway.calls.some(({ path }) => path === "/sign-in"));
+  });
+
   test("a lease that is gone, or a key that is taken back, is lost at once", async (t) => {
     const { start, reason, gateway, access, renewals } = await keeping(t);
     gateway.endLease(access.lease);
@@ -189,7 +243,19 @@ describe("the lease of a command", () => {
 
     const closing = await setup(t);
     closing.gateway.fault("DELETE", /leases/, "drop");
-    assert.equal((await closing.inside({ args: ["--close", "--", "sh", "-c", "exit 5"] })).code, 5);
+    assert.deepEqual(await closing.inside({ args: ["--close", "--", "sh", "-c", "exit 5"] }), { code: 5, errors: [] });
+    // nothing to say: it goes back by itself soon
+    assert.equal(closing.keptFor(), 90_000);
+  });
+
+  test("a gateway that falls silent does not hold the connector after the command", { timeout: 40_000 }, async (t) => {
+    const { start, gateway } = await setup(t);
+    const { out, ended } = start(["--", "sh", "-c", "echo up; sleep 1; exit 5"]);
+    await until(() => out.stdout, { what: "the command", ms: 15_000 });
+    // the tunnel's other side reads nothing any more, so it does not answer the close either
+    gateway.tunnels[0].ws.pause();
+    const over = await Promise.race([ended, new Promise((resolve) => setTimeout(resolve, 15_000, "still running").unref())]);
+    assert.equal(over.code, 5, String(over));
   });
 
   test("a slow renewal is waited for, so that it cannot undo the last one", async (t) => {
@@ -234,7 +300,7 @@ describe("the lease of a command", () => {
     // the download never answers
     const pins = { here: { files: [{ url: `${gateway.url}/adb.zip`, sha256: "0" }], tool: "sh", unpack: () => [], adb: "adb", libraries: [] } };
     gateway.fault("GET", /adb\.zip$/, "hang", 9);
-    const running = inside({ leaseTimes: { everyMs: 200 }, adbOptions: { env: { PATH: "/bin", HOME: home }, system: "here", pins } });
+    const running = inside({ leaseTimes: { everyMs: 200, ttlMs: 1500 }, adbOptions: { env: { PATH: "/bin", HOME: home }, system: "here", pins } });
     await until(() => gateway.calls.some(({ path }) => path === "/adb.zip"), { what: "the download" });
     gateway.endLease(access.lease);
     assert.deepEqual(await running, { code: 75, errors: [`emulator: ${GONE}`] });

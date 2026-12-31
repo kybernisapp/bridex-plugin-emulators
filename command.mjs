@@ -49,6 +49,7 @@ const SCRIPT = [
   `_f="$_d/connect-$(printf %.12s "$_s").mjs"`,
   `no() { [ -z "$_t" ] || rm -f "$_t"; echo "emulator: $1" >&2; exit 75; }`,
   `ok() { [ "$({ sha256sum <"$1" || shasum -a 256 <"$1"; } 2>/dev/null | cut -c1-64)" = "$_s" ]; }`,
+  `node -e 'process.exit(parseInt(process.versions.node) < 22 ? 1 : 0)' 2>/dev/null || no "Node 22 or newer is needed"`,
   `mkdir -p "$_d" && [ ! -L "$_d" ] && chmod 700 "$_d" || no "cannot use the folder $_d"`,
   `if [ -L "$_f" ] || { [ -e "$_f" ] && [ ! -f "$_f" ]; }; then no "$_f is not a plain file, remove it"; fi`,
   `if ! ok "$_f"; then ` +

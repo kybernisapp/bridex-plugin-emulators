@@ -259,8 +259,51 @@ describe("a socket that drops", () => {
     assert.equal(await tunnel.ready, true);
   });
 
-  test("the limits: 60 s without a tunnel, pauses that grow to 8 s", () => {
-    assert.deepEqual(TUNNEL_TIMES, { giveUpMs: 60_000, attemptMs: 15_000, checkMs: 10_000, pauseMs: 500, maxPauseMs: 8000 });
+  test("a connection that died without a word is replaced once sent bytes stay unconfirmed", async (t) => {
+    const { gateway, start, dial, attempts } = await setup(t);
+    const tunnel = await start({ times: { ...QUICK, silentMs: 300 } });
+    const first = await dial(tunnel);
+    await answered(first, "one");
+    gateway.tunnels[0].ws.pause();
+    first.write("two");
+    await first.gone;
+    await answered(await dial(tunnel), "three");
+    assert.equal(attempts(), 2);
+  });
+
+  test("a quiet connection with nothing unconfirmed stays, however long", async (t) => {
+    const { start, dial, attempts } = await setup(t);
+    const clock = createClock();
+    const tunnel = await start({ clock, times: {} });
+    const socket = await dial(tunnel);
+    await answered(socket, "one");
+    await until(() => clock.pending() === 0, { what: "the confirmation" });
+    await clock.advance(600_000);
+    await answered(socket, "two");
+    assert.equal(attempts(), 1);
+  });
+
+  test("a device that is slow to take bytes but sends some is alive", async (t) => {
+    const { gateway, start, dial, connections, attempts } = await setup(t);
+    gateway.onOpen = (c) => (c.autoCredit = false);
+    const clock = createClock();
+    const tunnel = await start({ clock, times: {} });
+    const socket = await dial(tunnel);
+    socket.write("one");
+    await until(() => connections()[0]?.received === 3, { what: "the bytes" });
+    for (let i = 0; i < 3; i++) {
+      await clock.advance(50_000);
+      const heard = once(socket, "data");
+      connections()[0].send("x");
+      await heard;
+    }
+    assert.equal(attempts(), 1);
+    await clock.advance(60_000);
+    await socket.gone;
+  });
+
+  test("the limits: 60 s without a tunnel or a sign of life, pauses that grow to 8 s", () => {
+    assert.deepEqual(TUNNEL_TIMES, { giveUpMs: 60_000, attemptMs: 15_000, checkMs: 10_000, silentMs: 60_000, pauseMs: 500, maxPauseMs: 8000 });
   });
 });
 
@@ -321,14 +364,35 @@ describe("the end", () => {
 
   test("a lease that ended while the tunnel was down", async (t) => {
     const { gateway, lease, start, reasonOf } = await setup(t);
-    const tunnel = await start({ times: { ...QUICK, pauseMs: 100 } });
+    const tunnel = await start({ times: { ...QUICK, pauseMs: 100, giveUpMs: 800 } });
     await tunnel.ready;
     gateway.dropTunnels();
     await until(() => gateway.tunnels[0].ws.readyState === 3, { what: "the drop" });
     gateway.endLease(lease.id);
     assert.equal((await reasonOf(tunnel)).code, "LEASE_ENDED");
     // not the upgrades: Node 26 repeats one by itself after a 401
-    assert.equal(gateway.calls.filter((c) => c.method === "GET" && ONE_LEASE.test(c.path)).length, 1);
+    assert.ok(gateway.calls.filter((c) => c.method === "GET" && ONE_LEASE.test(c.path)).length > 1);
+  });
+
+  test("a gateway that was restarted and does not know the lease yet: the tunnel comes back", async (t) => {
+    const { gateway, start, dial } = await setup(t);
+    const tunnel = await start();
+    const first = await dial(tunnel);
+    await answered(first, "one");
+    gateway.rebuilding = true;
+    gateway.dropTunnels(1001);
+    await first.gone;
+    await until(() => gateway.calls.filter((c) => c.method === "GET" && ONE_LEASE.test(c.path)).length >= 3, { what: "the questions" });
+    gateway.rebuilding = false;
+    await answered(await dial(tunnel), "two");
+  });
+
+  test("a redirect says nothing about the lease", async (t) => {
+    const { gateway, start } = await setup(t);
+    gateway.fault("GET", TUNNEL, { status: 503 });
+    gateway.fault("GET", ONE_LEASE, { status: 302, body: "", headers: { Location: `${gateway.url}/no-such-page` } });
+    assert.equal(await (await start()).ready, true);
+    assert.ok(!gateway.calls.some(({ path }) => path === "/no-such-page"));
   });
 
   for (const status of [401, 403, 404])

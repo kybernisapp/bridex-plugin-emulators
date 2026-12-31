@@ -23,6 +23,13 @@ describe("the session", () => {
     await nothingLeft();
   });
 
+  test("the adb server looks for no other emulators and devices", async (t) => {
+    const { inside, serverCall } = await setup(t);
+    assert.equal((await inside()).code, 0);
+    const { ADB_LOCAL_TRANSPORT_MAX_PORT, ADB_MDNS_AUTO_CONNECT } = serverCall().env;
+    assert.deepEqual([ADB_LOCAL_TRANSPORT_MAX_PORT, ADB_MDNS_AUTO_CONNECT], ["5553", "0"]);
+  });
+
   test("a signal gives 128 + n, a missing program 127, one that may not run 126", async (t) => {
     const { inside } = await setup(t);
     assert.equal((await inside({ args: ["--", "sh", "-c", "kill -9 $$"] })).code, 137);

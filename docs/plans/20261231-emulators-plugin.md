@@ -141,7 +141,7 @@
 - [x] make `connect.mjs` (no imports but `node:`) export `createTunnel`, `ensureAdb` and `runSession` with the clock, intervals, pins and folders as parameters, so tests need no real minutes; `main()` runs only when the file itself is started, also through a link
 - [x] write the tunnel client for the frames under Technical Details: one WebSocket and a listener on `127.0.0.1` with a free port. An `adb` server keeps one connection per device, so there is one at a time: a new one resets the one before and takes the next even number; END or RESET from the worker closes the local socket, a closed local socket sends RESET
 - [x] honour flow control both ways: send only within the credit, grant credit after the local socket took the bytes, pause the local socket otherwise
-- [x] when the socket drops, reconnect with a growing pause for at most 60 s; `WebSocket` hides the HTTP status, so after a failed upgrade ask `GET /v1/leases/<id>` with the key: 401, 403 and 404 end it, 503 and network errors go on; stop on 4001 and 4003
+- [x] when the socket drops, reconnect with a growing pause for at most 60 s; `WebSocket` hides the HTTP status, so after a failed upgrade ask `GET /v1/leases/<id>` with the key: 403 ends it, 401 and 404 only when there was no tunnel before (see ⚠️ "A gateway that has just started"), 503 and network errors go on; stop on 4001 and 4003
 - [x] add the tunnel endpoint to the fake gateway, with frame tests written from the documented bytes
 - [x] write tests: 20 MB both ways with a slow reader, a second connection replaces the first, frames at the size limit, a dropped socket that comes back
 - [x] write tests for REFUSED, tunnels switched off for good, a lease that ended while disconnected, a revoked key, a malformed frame
@@ -190,7 +190,7 @@
 
 ## Technical Details
 
-**Plugin context used**: `ctx.config`, `ctx.log`, `ctx.z`, `ctx.registerTool({ name, description, schema, handler(args, call) })` with `call = { workspace, agent, runId, sessionKey, taskId }`, `ctx.registerCheck`, `ctx.needsConfig`, `ctx.onShutdown`, `ctx.wakeAgent({ workspace, agent, key, prompt, sessionKey })`, `ctx.withdrawWake({ workspace, agent, key })`, `ctx.jobs.track({ workspace, agent, taskId, sessionKey, runId, externalId, model, label })` → id, `ctx.jobs.settle(id, { status, result | error })`, `ctx.jobs.pending()`. Nothing else, so older instances work. A tool call may take up to about 170 s.
+**Plugin context used**: `ctx.config`, `ctx.log`, `ctx.z`, `ctx.registerTool({ name, description, schema, handler(args, call) })` with `call = { workspace, agent, runId, sessionKey, taskId }`, `ctx.registerCheck`, `ctx.needsConfig`, `ctx.onShutdown`, `ctx.wakeAgent({ workspace, agent, key, prompt, sessionKey })`, `ctx.withdrawWake({ workspace, agent, key })`, `ctx.jobs.track({ workspace, agent, taskId, sessionKey, runId, externalId, model, label })` → id, `ctx.jobs.settle(id, { status, result | error })`, `ctx.jobs.pending()`. Nothing else, so instances from Bridex 0.1.1296 on work (the build that added `ctx.withdrawWake`). A tool call may take up to about 170 s.
 
 **Jobs**: labels `emulators: queue <android>`, `emulators: lease <android>`, `emulators: closing`, all with `externalId` = the plugin's id `bx-<uuid>`, which is also the lease's `runId` and the request's `Idempotency-Key`. `model` holds the Android version: after a restart a closing job needs it to send the same request again. The queue job is tracked before the request is sent. Order on a grant: track the lease job, wake, settle the queue job. A crash between two steps may repeat a wake, never lose an emulator. `ctx.wakeAgent` merges a repeated key only while the earlier wake is pending.
 
@@ -213,6 +213,12 @@ A body without `Content-Type: application/json` gets 415. Errors: `{"error":{"co
 
 ⚠️ **One waiting request per instance** (found in Task 1 in the source of Simlock 0.13.0, `leasing/wait-queue.js`, `requesterLimitDecision`; not checked on the running gateway): a requester that has a request in the queue or being prepared gets 409 `REQUESTER_ALREADY_LEASED` for the next one on the same platform, whatever `lease.maxPerRequester` is. All agents of an instance are one requester. The fake gateway does the same.
 
+⚠️ **A gateway that has just started** (found in review in the source of Simlock 0.13.0, `gateway/fleet-forwarding.js` `REBUILD_WINDOW_MS`, `auth/strategies/handover`; not checked on the running gateway): for up to 60 s, until the emulator's computer has reported, the gateway does not know a lease that is alive. `GET /v1/leases/<id>` answers 404, the list omits it and its handover key gets 401; only renew, release and exec with the instance's token answer 503. So:
+- the plugin takes a 404 of a read for the end only when a renewal says 404 too, and after its own restart it looks for a lease that is not listed for 60 s;
+- the connector takes 401 and 404 for the end only when the lease was not alive before; otherwise its limits decide (60 s without a tunnel, 90 s without a renewal).
+
+**Jobs and tasks** (found in review in the source of Bridex, `runtime/idleResume.ts`): a running job with the task or run of an agent counts as something that will wake it, and a task left undone is then not resumed. The lease and closing jobs wake nobody, so they carry `taskId: null` and `runId: null`.
+
 **Tunnel**: WebSocket `GET /v1/leases/<id>/tunnel` with the key. One binary message per frame: tag byte, 4-byte big-endian connection number, payload; 65541 bytes at most.
 
 | Tag | Name | Sent by | Payload |
@@ -228,7 +234,7 @@ A body without `Content-Type: application/json` gets 415. Errors: `{"error":{"co
 
 Each direction starts with a window of 262144 bytes. Close codes: 4001 the lease or key ended, 4003 refused or revoked, 1001 the gateway stopped, 1011 the lease's worker stopped answering.
 
-**`WebSocket` of Node** (measured in Task 7 with 22.14.0, 22.22.1 and 26.8.1): after a failed upgrade Node 22 sends only `error`, Node 26 `error` and `close`; Node 26 repeats an upgrade once by itself after a 401. The connector takes either event as the end of an attempt.
+**`WebSocket` of Node** (measured in Task 7 with 22.14.0, 22.22.1 and 26.8.1): after a failed upgrade Node 22 sends only `error`, Node 26 `error` and `close`; Node 26 repeats an upgrade once by itself after a 401. The connector takes either event as the end of an attempt. It shows no pings, so a connection that died without a word is found by bytes that stay without CREDIT for 60 s while nothing else arrives. A `close()` the other side never answers holds the process, so `main()` ends with `process.exit`.
 
 **Connect command**: `connect.mjs` is fetched with `curl` from `https://raw.githubusercontent.com/<owner>/<repo>/<commit>/connect.mjs` into `${XDG_CACHE_HOME:-$HOME/.cache}/bridex-emulators/connect-<first 12 digits of its SHA-256>.mjs`, checked against the full SHA-256 that the plugin takes from its own copy, before every start and not only after the download, and started as `EMULATOR_ACCESS='<base64url JSON: url, lease, key, until>' node <file> [--close] -- <command>`. The cache folder has mode 700. `until` is the lease's deadline, so the 60 minutes hold while the server is away. The answer shows the command with `bash check.sh`. The download and the check run in a fixed `sh -c` script that gets address and hash as arguments, so nothing leaks into the agent's shell; it hides the key from the programs it runs and ends with 75 when the connector could not be started.
 

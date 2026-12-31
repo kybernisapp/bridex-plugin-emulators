@@ -21,6 +21,40 @@ const SYSTEM_CLOCK = {
   clearInterval: (id) => clearInterval(id),
 };
 
+// -- the lease at the gateway -----------------------------------------------
+
+const leaseAddress = ({ url, lease }) => `${url.replace(/\/+$/, "")}/v1/leases/${encodeURIComponent(lease)}`;
+
+/** One call about the lease with its key; gives the HTTP status, or 0 without an answer. */
+async function askLease(access, { clock, limitMs, signal, method = "GET", path = "", body }) {
+  const late = new AbortController();
+  const timer = clock.setTimeout(() => late.abort(), limitMs);
+  try {
+    const answer = await fetch(leaseAddress(access) + path, {
+      method,
+      headers: { Authorization: `Bearer ${access.key}`, ...(body && { "Content-Type": "application/json" }) },
+      body: body && JSON.stringify(body),
+      redirect: "manual",
+      signal: signal ? AbortSignal.any([late.signal, signal]) : late.signal,
+    });
+    await answer.body?.cancel();
+    return answer.status;
+  } catch {
+    return 0;
+  } finally {
+    clock.clearTimeout(timer);
+  }
+}
+
+/**
+ * The gateway does not know the lease or its key. For a lease that was alive
+ * before, this is no proof of its end: for up to a minute after its own start
+ * the gateway answers so, until the emulator's computer has reported to it.
+ */
+const isUnknown = (status) => status === 401 || status === 404;
+const NOT_ALLOWED_STATUS = 403;
+const GONE = "The emulator has gone back to the pool.";
+
 // -- tunnel -----------------------------------------------------------------
 
 /** One binary WebSocket message per frame: tag, 4-byte connection number, payload. */
@@ -48,6 +82,8 @@ export const TUNNEL_TIMES = {
   attemptMs: 15_000,
   /** one question about the lease */
   checkMs: 10_000,
+  /** sent bytes that are not confirmed, and no frame at all: the connection is dead */
+  silentMs: 60_000,
   /** the first pause between attempts; each next one is twice as long */
   pauseMs: 500,
   maxPauseMs: 8_000,
@@ -102,20 +138,23 @@ function refusalCode(payload) {
  *   ended before. `ended`: why there will be no tunnel any more. Neither rejects.
  */
 export async function createTunnel({ url, lease, key, clock = SYSTEM_CLOCK, times = {} }) {
-  const { giveUpMs, attemptMs, checkMs, pauseMs, maxPauseMs } = { ...TUNNEL_TIMES, ...times };
-  const leaseUrl = `${url.replace(/\/+$/, "")}/v1/leases/${encodeURIComponent(lease)}`;
-  const headers = { Authorization: `Bearer ${key}` };
+  const { giveUpMs, attemptMs, checkMs, silentMs, pauseMs, maxPauseMs } = { ...TUNNEL_TIMES, ...times };
+  const access = { url, lease, key };
 
-  /** The WebSocket in use: `{ socket, up, timer }`; `up` after READY. */
+  /** The WebSocket in use: `{ socket, up, timer, silence }`; `up` after READY. */
   let link = null;
   /** The local connection: `{ socket, id, sendCredit, window, unsent }`; `id` is 0 until it is open at the worker. */
   let local = null;
   let lastId = 0;
   let over = false;
+  /** there was a tunnel, so the lease was alive */
+  let wasUp = false;
+  /** the gateway's last word about the lease was that it does not know it */
+  let unknown = false;
   let pause = pauseMs;
   let pauseTimer;
   let giveUpTimer;
-  let check = null;
+  const check = new AbortController();
 
   const ready = Promise.withResolvers();
   const ended = Promise.withResolvers();
@@ -160,6 +199,7 @@ export async function createTunnel({ url, lease, key, clock = SYSTEM_CLOCK, time
     local.id = lastId += 2;
     local.sendCredit = WINDOW_BYTES;
     local.window = WINDOW_BYTES;
+    stopListening();
     send(OPEN, local.id, json(ADB_PORT));
     pump();
   }
@@ -170,12 +210,33 @@ export async function createTunnel({ url, lease, key, clock = SYSTEM_CLOCK, time
       const count = Math.min(local.unsent.length, DATA_BYTES, local.sendCredit);
       send(DATA, local.id, local.unsent.subarray(0, count));
       local.sendCredit -= count;
+      link.silence ??= listen(link);
       local.unsent = count < local.unsent.length ? local.unsent.subarray(count) : null;
     }
     if (!local.unsent) local.socket.resume();
   }
 
   // -- the worker's side
+
+  /**
+   * WebSocket tells nothing of a connection that died without a word. But the
+   * worker confirms every DATA with CREDIT as soon as the device has taken it.
+   */
+  function listen(which) {
+    return clock.setTimeout(() => {
+      if (link === which && local?.id && local.sendCredit < WINDOW_BYTES) dropped(which);
+    }, silentMs);
+  }
+
+  function stopListening() {
+    clock.clearTimeout(link.silence);
+    link.silence = undefined;
+  }
+
+  function heard() {
+    stopListening();
+    if (local?.id && local.sendCredit < WINDOW_BYTES) link.silence = listen(link);
+  }
 
   /** @returns {boolean} false when the frame is not as the protocol says */
   function receive(data) {
@@ -220,6 +281,8 @@ export async function createTunnel({ url, lease, key, clock = SYSTEM_CLOCK, time
   function opened() {
     if (link.up) return;
     link.up = true;
+    wasUp = true;
+    unknown = false;
     clock.clearTimeout(link.timer);
     clock.clearTimeout(giveUpTimer);
     giveUpTimer = undefined;
@@ -232,15 +295,15 @@ export async function createTunnel({ url, lease, key, clock = SYSTEM_CLOCK, time
 
   /** Runs from the first attempt or the drop until READY, across all attempts. */
   function limitOutage() {
-    giveUpTimer ??= clock.setTimeout(
-      () => finish("UNREACHABLE", `There was no connection to the emulator for ${Math.round(giveUpMs / 1000)} seconds.`),
-      giveUpMs,
-    );
+    giveUpTimer ??= clock.setTimeout(() => {
+      if (unknown) leaseOver();
+      else finish("UNREACHABLE", `There was no connection to the emulator for ${Math.round(giveUpMs / 1000)} seconds.`);
+    }, giveUpMs);
   }
 
   function connect() {
     limitOutage();
-    const socket = new WebSocket(`${leaseUrl.replace(/^http/, "ws")}/tunnel`, { headers });
+    const socket = new WebSocket(`${leaseAddress(access).replace(/^http/, "ws")}/tunnel`, { headers: { Authorization: `Bearer ${key}` } });
     const mine = { socket, up: false, timer: clock.setTimeout(() => dropped(mine), attemptMs) };
     link = mine;
     socket.binaryType = "arraybuffer";
@@ -248,8 +311,9 @@ export async function createTunnel({ url, lease, key, clock = SYSTEM_CLOCK, time
       if (link === mine) socket.send(frame(HELLO, 0, json({ tunnels: [ADB_PORT] })));
     });
     socket.addEventListener("message", ({ data }) => {
-      if (link !== mine || receive(data)) return;
-      finish("PROTOCOL", "The emulator pool sent something this connector does not understand.");
+      if (link !== mine) return;
+      if (!receive(data)) finish("PROTOCOL", "The emulator pool sent something this connector does not understand.");
+      else if (link === mine) heard();
     });
     // some versions of Node send no "close" when the upgrade fails
     socket.addEventListener("error", () => dropped(mine));
@@ -264,18 +328,20 @@ export async function createTunnel({ url, lease, key, clock = SYSTEM_CLOCK, time
     if (code === NOT_ALLOWED) return finish("REFUSED", "The emulator pool no longer allows the connection to the emulator.");
     if (which.up) return again();
     // WebSocket does not tell the HTTP status of a failed upgrade
-    leaseIsOver().then((yes) => {
+    askLease(access, { clock, limitMs: checkMs, signal: check.signal }).then((status) => {
       if (over) return;
-      if (yes) leaseOver();
+      unknown = isUnknown(status);
+      if (status === NOT_ALLOWED_STATUS || (unknown && !wasUp)) leaseOver();
       else again();
     });
   }
 
   function hangUp() {
     if (!link) return;
-    const { socket, timer } = link;
+    const { socket, timer, silence } = link;
     link = null;
     clock.clearTimeout(timer);
+    clock.clearTimeout(silence);
     socket.close();
   }
 
@@ -285,30 +351,14 @@ export async function createTunnel({ url, lease, key, clock = SYSTEM_CLOCK, time
     pause = Math.min(pause * 2, maxPauseMs);
   }
 
-  /** Only a clear answer counts: a gateway that is away or restarts says nothing about the lease. */
-  async function leaseIsOver() {
-    check = new AbortController();
-    const { signal } = check;
-    const timer = clock.setTimeout(() => check.abort(), checkMs);
-    try {
-      const res = await fetch(leaseUrl, { headers, redirect: "manual", signal });
-      await res.body?.cancel();
-      return [401, 403, 404].includes(res.status);
-    } catch {
-      return false;
-    } finally {
-      clock.clearTimeout(timer);
-    }
-  }
-
-  const leaseOver = () => finish("LEASE_ENDED", "The emulator has gone back to the pool.");
+  const leaseOver = () => finish("LEASE_ENDED", GONE);
 
   function finish(code, message) {
     if (over) return;
     over = true;
     clock.clearTimeout(pauseTimer);
     clock.clearTimeout(giveUpTimer);
-    check?.abort();
+    check.abort();
     hangUp();
     if (local) dropLocal();
     server.close();
@@ -799,11 +849,7 @@ export async function openSession({ access, adb, env, clock = SYSTEM_CLOCK, time
     // -- wait for the device
 
     const stop = new AbortController();
-    const ask = (...args) =>
-      new Promise((resolve) => {
-        const options = { env: { ...plain, ...adb.env, ADB_SERVER_SOCKET: socket }, timeout: probeMs, killSignal: "SIGKILL", signal: stop.signal };
-        execFile(adb.path, args, options, (error, stdout) => resolve(error ? null : stdout));
-      });
+    const ask = (...args) => output(adb.path, args, { env: { ...plain, ...adb.env, ADB_SERVER_SOCKET: socket }, timeout: probeMs, signal: stop.signal });
     const pause = () => new Promise((resolve) => clock.setTimeout(resolve, pauseMs));
     const prepare = async () => {
       while (!stop.signal.aborted && (await ask("devices")) === null) await pause();
@@ -877,36 +923,20 @@ export const LEASE_TIMES = {
  *   may not be used any more. `end` renews for the last time or gives the
  *   emulator back, and says whether that worked. None of them rejects.
  */
-export function keepLease({ access: { url, lease, key, until }, clock = SYSTEM_CLOCK, times = {} }) {
+export function keepLease({ access, clock = SYSTEM_CLOCK, times = {} }) {
   const { everyMs, ttlMs, keepMs, callMs } = { ...LEASE_TIMES, ...times };
-  const leaseUrl = `${url.replace(/\/+$/, "")}/v1/leases/${encodeURIComponent(lease)}`;
-  const deadline = Date.parse(until);
+  const deadline = Date.parse(access.until);
   const lost = Promise.withResolvers();
   let state = "kept"; // or "lost", or "gone": the gateway said so
+  /** a renewal has worked, so the lease was alive */
+  let wasKept = false;
+  /** the last answer was that the gateway does not know the lease */
+  let unknown = false;
   let ending = false;
   let running = null;
   let expiry;
 
-  /** The HTTP status, or 0 without an answer. */
-  async function call(method, path = "", body) {
-    const stop = new AbortController();
-    const timer = clock.setTimeout(() => stop.abort(), callMs);
-    try {
-      const answer = await fetch(leaseUrl + path, {
-        method,
-        headers: { Authorization: `Bearer ${key}`, ...(body && { "Content-Type": "application/json" }) },
-        body: body && JSON.stringify(body),
-        redirect: "manual",
-        signal: stop.signal,
-      });
-      await answer.body?.cancel();
-      return answer.status;
-    } catch {
-      return 0;
-    } finally {
-      clock.clearTimeout(timer);
-    }
-  }
+  const call = (method, path, body) => askLease(access, { clock, limitMs: callMs, method, path, body });
 
   function stopTimers() {
     clock.clearInterval(interval);
@@ -923,15 +953,19 @@ export function keepLease({ access: { url, lease, key, until }, clock = SYSTEM_C
   /** Without another renewal the lease has ended by then. */
   function expectEnd(from) {
     clock.clearTimeout(expiry);
-    const message = `The emulator pool could not be reached for ${Math.round(ttlMs / 1000)} seconds, so the emulator may be gone.`;
-    expiry = clock.setTimeout(() => lose(message), from + ttlMs - clock.now());
+    expiry = clock.setTimeout(() => {
+      if (unknown) lose(GONE, "gone");
+      else lose(`The emulator pool could not be reached for ${Math.round(ttlMs / 1000)} seconds, so the emulator may be gone.`);
+    }, from + ttlMs - clock.now());
   }
 
   async function renew(ms) {
     const from = clock.now();
     const status = await call("POST", "/renew", { ttlMs: Math.min(ms, deadline - from) });
-    if ([401, 403, 404].includes(status)) lose("The emulator has gone back to the pool.", "gone");
+    unknown = isUnknown(status);
+    if (status === NOT_ALLOWED_STATUS || (unknown && !wasKept)) lose(GONE, "gone");
     if (status !== 200) return false;
+    wasKept = true;
     if (state === "kept" && !ending) expectEnd(from);
     return true;
   }
@@ -1063,12 +1097,14 @@ export async function runSession({ args = process.argv.slice(2), env = process.e
 
 async function main() {
   if (process.argv[2] === SUPERVISE) return supervise();
+  let code = 1;
   try {
-    process.exitCode = await runSession();
+    code = await runSession();
   } catch (e) {
     console.error(`emulator: ${e.message}`);
-    process.exitCode = 1;
   }
+  // all is cleaned up; a WebSocket whose other side is silent would hold the process for ever
+  process.exit(code);
 }
 
 /** Started itself, maybe through a link, and not imported. */

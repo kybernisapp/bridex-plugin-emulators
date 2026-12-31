@@ -37,11 +37,9 @@ export default function activate(ctx, { dir = dirname(fileURLToPath(import.meta.
       "Install this plugin from the catalog or from its public https://github.com/<owner>/<repo> address: agents download the connector from there, at the installed commit.",
     );
 
-  let checker;
   let gateway;
   try {
     gateway = createGateway({ url, token });
-    checker = createGateway({ url, token, callMs: CHECK_MS });
   } catch (e) {
     return ctx.needsConfig(e.message);
   }
@@ -59,8 +57,8 @@ export default function activate(ctx, { dir = dirname(fileURLToPath(import.meta.
 
   ctx.registerCheck(async () => {
     try {
-      const { signal } = running;
-      const [, { versions }] = await Promise.all([checker.identity({ signal }), checker.catalog({ signal })]);
+      const limits = { signal: running.signal, limitMs: CHECK_MS };
+      const [, { versions }] = await Promise.all([gateway.identity(limits), gateway.catalog(limits)]);
       if (!versions.length) return { ok: false, message: "The emulator pool answers, but it has no Android version." };
       return { ok: true, message: `The emulator pool answers. Android versions: ${versions.join(", ")}.` };
     } catch (e) {

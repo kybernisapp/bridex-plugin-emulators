@@ -30,8 +30,7 @@ describe("emulator_open", () => {
     assert.match(body.runId, /^bx-[0-9a-f-]{36}$/);
     assert.deepEqual(body, { platform: "android", os: "34", ttlMs: 10 * MINUTE, runId: body.runId, label: "team-a/tester" });
     assert.deepEqual(jobs(), [["emulators: queue 34", "succeeded"], ["emulators: lease 34", "running"]]);
-    for (const job of instance.jobs)
-      assert.deepEqual([job.externalId, job.workspace, job.agent, job.sessionKey, job.runId], [body.runId, "team-a", "tester", "agent:tester:chat:1", "run_1"]);
+    for (const job of instance.jobs) assert.deepEqual([job.externalId, job.workspace, job.agent, job.sessionKey], [body.runId, "team-a", "tester", "agent:tester:chat:1"]);
   });
 
   test("the job is there before the request is sent", async (t) => {
@@ -47,6 +46,15 @@ describe("emulator_open", () => {
     const { say, gateway } = await setup(t, { versions: ["35", "34"] });
     assert.match(await say("emulator_open", { android: " " }), /Android 35/);
     assert.equal(only(gateway.leases).os, "35");
+  });
+
+  test("a pool that names no default gives the newest version, and one without versions says so", async (t) => {
+    const { say, gateway } = await setup(t, { versions: ["35", "9"] });
+    const catalog = (runtimes) => gateway.fault("GET", /catalog/, { status: 200, body: { platforms: [{ platform: "android", runtimes }] } });
+    catalog([]);
+    await assert.rejects(say("emulator_open"), /has no Android version/);
+    catalog(["35", "9"]);
+    assert.match(await say("emulator_open"), /You have an Android 35/);
   });
 
   test("an unknown version: the answer lists the ones there are", async (t) => {
@@ -101,13 +109,17 @@ describe("reopening", () => {
   test("never past the 60 minutes, and a new emulator after them", async (t) => {
     const { say, gateway, clock } = await setup(t);
     const first = accessIn(await say("emulator_open"));
+    let answer;
     for (let i = 0; i < 6; i++) {
       await clock.advance(9 * MINUTE + 30_000);
-      await say("emulator_open");
+      answer = await say("emulator_open");
     }
+    assert.match(answer, /Start it within 3 minutes\..* in 3 minutes at the latest/);
     assert.equal(clock.now(), Date.parse(first.until) - 3 * MINUTE);
     assert.equal(only(gateway.leases).expiresAt, Date.parse(first.until));
-    await clock.advance(3 * MINUTE);
+    await clock.advance(2 * MINUTE + 30_000);
+    assert.match(await say("emulator_open"), /Start it within less than a minute\..* in less than a minute at the latest/);
+    await clock.advance(30_000);
     assert.notEqual(accessIn(await say("emulator_open")).lease, first.lease);
   });
 

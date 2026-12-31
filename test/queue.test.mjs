@@ -5,6 +5,7 @@ import { accessIn, MINUTE, only, other, setup } from "./setup.mjs";
 
 const REQUESTS = /^\/v1\/lease-requests$/;
 const ONE_REQUEST = /^\/v1\/lease-requests\/[^/]+$/;
+const HTML = "<html>sign in</html>";
 const ONE_LEASE = /^\/v1\/leases\/[^/]+$/;
 const third = { agent: "third", sessionKey: "agent:third:chat:1" };
 
@@ -18,7 +19,7 @@ async function busyPool(t, options) {
     /** Open, wait in vain and be sent away. */
     leaveWaiting: (by = {}, args = {}) => env.running(env.say("emulator_open", args, by), 5000),
     /** Let time pass while the plugin works, until the check holds. */
-    passing: (check, what) => until(async () => (await env.clock.advance(1000), check()), { what }),
+    passing: (check, what) => until(async () => (await env.clock.advance(1000), check()), { what, ms: 30_000 }),
     requestOf: (agent) => [...env.gateway.requests.values()].findLast((r) => r.label === `team-a/${agent}`),
     leaseOf: (agent) => [...env.gateway.leases.values()].find((l) => l.label === `team-a/${agent}`),
   };
@@ -76,6 +77,73 @@ describe("a busy pool", () => {
     free();
     await until(() => instance.wakeCalls.length === 1);
     assert.equal(instance.wakeCalls[0].sessionKey, "agent:tester:chat:2");
+  });
+
+  test("an outage while the call still waits does not end it", async (t) => {
+    const { say, free, gateway, calls, running, instance } = await busyPool(t);
+    const open = say("emulator_open");
+    await until(() => calls("GET", ONE_REQUEST).length === 1);
+    gateway.fault("GET", ONE_REQUEST, "drop", 5);
+    const cut = until(() => calls("GET", ONE_REQUEST).length >= 7, { ms: 30_000 }).then(free);
+    accessIn(await running(open));
+    await cut;
+    assert.equal(calls("POST", REQUESTS).length, 1);
+    assert.equal(instance.wakeCalls.length, 0);
+  });
+
+  test("only the job that will wake the agent names its task and run", async (t) => {
+    const { leaveWaiting, free, instance } = await busyPool(t);
+    await leaveWaiting({ taskId: "task_1", runId: "run_7" });
+    free();
+    await until(() => instance.jobs.length === 2);
+    assert.deepEqual(instance.jobs.map((j) => [j.label, j.taskId, j.runId]), [["emulators: queue 34", "task_1", "run_7"], ["emulators: lease 34", null, null]]);
+  });
+
+  test("Bridex cannot note the grant down at first: it is tried again and the agent is woken once", async (t) => {
+    const { leaveWaiting, free, ctx, jobs, logs, instance, passing, say, leaseOf } = await busyPool(t);
+    await leaveWaiting();
+    const { track } = ctx.jobs;
+    let failures = 2;
+    ctx.jobs.track = (job) => {
+      if (failures-- > 0) throw new Error("SQLITE_BUSY");
+      return track(job);
+    };
+    free();
+    await passing(() => instance.wakeCalls.length === 1, "the wake");
+    assert.match(logs.at(-1).text, /could not hand over/);
+    assert.deepEqual(jobs(), [["emulators: queue 34", "succeeded"], ["emulators: lease 34", "running"]]);
+    assert.equal(accessIn(await say("emulator_open")).lease, leaseOf("tester").id);
+  });
+
+  test("closed while the grant could not be noted down: no job comes afterwards", async (t) => {
+    const { leaveWaiting, free, ctx, jobs, logs, say, gateway, clock } = await busyPool(t);
+    await leaveWaiting();
+    const { track } = ctx.jobs;
+    ctx.jobs.track = () => {
+      throw new Error("SQLITE_BUSY");
+    };
+    free();
+    await until(() => logs.some(({ text }) => /could not hand over/.test(text)));
+    ctx.jobs.track = track;
+    assert.match(await say("emulator_close"), /^Closed/);
+    await clock.advance(MINUTE);
+    assert.equal(gateway.leases.size, 0);
+    assert.deepEqual(jobs(), [["emulators: queue 34", "succeeded"]]);
+  });
+
+  test("a queue job that cannot be ended does not repeat the wake", async (t) => {
+    const { leaveWaiting, free, ctx, logs, instance, clock } = await busyPool(t);
+    await leaveWaiting();
+    const { settle } = ctx.jobs;
+    ctx.jobs.settle = () => {
+      throw new Error("SQLITE_BUSY");
+    };
+    free();
+    await until(() => logs.some(({ text }) => /could not end the queue job/.test(text)));
+    ctx.jobs.settle = settle;
+    await clock.advance(MINUTE);
+    assert.equal(instance.wakeCalls.length, 1);
+    assert.equal(instance.jobs.length, 2);
   });
 
   test("an agent whose call still waits is not woken", async (t) => {
@@ -147,13 +215,15 @@ describe("a request that ends without an emulator", () => {
       assert.match(await say("emulator_close"), /nothing to close/);
     });
 
-  test("an outage and a 503 keep it", async (t) => {
+  test("an outage, a 503, a 429 and the pages of a proxy keep it", async (t) => {
     const { gateway, leaveWaiting, jobs, instance, free, calls, passing } = await busyPool(t);
     await leaveWaiting();
     gateway.fault("GET", ONE_REQUEST, "drop", 3);
     gateway.fault("GET", ONE_REQUEST, { status: 503, body: { error: { code: "NO_CAPACITY", message: "x" } } }, 3);
+    gateway.fault("GET", ONE_REQUEST, { status: 429, body: { error: { code: "TOO_MANY", message: "x" } } });
+    for (const status of [200, 404]) gateway.fault("GET", ONE_REQUEST, { status, body: HTML });
     const before = calls("GET", ONE_REQUEST).length;
-    await passing(() => calls("GET", ONE_REQUEST).length >= before + 7, "the attempts");
+    await passing(() => calls("GET", ONE_REQUEST).length >= before + 10, "the attempts");
     assert.deepEqual(jobs(), [["emulators: queue 34", "running"]]);
     assert.equal(instance.wakeCalls.length, 0);
     free();
@@ -345,6 +415,15 @@ describe("closing", () => {
     assert.deepEqual(jobs()[1], ["emulators: closing", "running"]);
     await passing(() => jobs()[1][1] === "succeeded", "the release");
     assert.equal(gateway.leases.size, 0);
+    assert.equal(instance.wakeCalls.length, 0);
+  });
+
+  test("a cancel the gateway refuses: the agent is not told that the request is gone", async (t) => {
+    const { say, leaveWaiting, gateway, instance } = await busyPool(t);
+    await leaveWaiting();
+    gateway.fault("DELETE", ONE_REQUEST, { status: 401, body: { error: { code: "UNAUTHENTICATED", message: "x" } } });
+    assert.match(await say("emulator_close"), /goes straight back/);
+    assert.equal(only(gateway.requests).state, "queued");
     assert.equal(instance.wakeCalls.length, 0);
   });
 

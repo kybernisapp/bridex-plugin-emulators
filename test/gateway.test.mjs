@@ -217,11 +217,18 @@ describe("calls that fail", () => {
 
   test("a gateway that does not answer in time", async (t) => {
     const { fake, refused } = await setup(t);
-    const client = createGateway({ url: fake.url, token: fake.token, callMs: 50, execMs: 50 });
-    fake.fault("GET", /identity/, "hang");
-    await refused(client.identity(), 0, "TIMEOUT");
+    const timed = async (promise) => {
+      const start = performance.now();
+      await refused(promise, 0, "TIMEOUT");
+      return performance.now() - start;
+    };
+    const client = createGateway({ url: fake.url, token: fake.token, callMs: 50, execMs: 400 });
+    fake.fault("GET", /identity/, "hang", 2);
+    assert.ok((await timed(client.identity())) < 300);
+    assert.ok((await timed(client.identity({ limitMs: 400 }))) >= 390);
+    // a command has a limit of its own
     fake.fault("POST", /exec/, "hang");
-    await refused(client.exec("wrk_1.lse_1", { tool: "adb", args: [] }), 0, "TIMEOUT");
+    assert.ok((await timed(client.exec("wrk_1.lse_1", { tool: "adb", args: [] }))) >= 390);
   });
 
   test("a wait has its own time on top of the limit of a call", async (t) => {

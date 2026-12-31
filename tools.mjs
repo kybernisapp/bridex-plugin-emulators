@@ -10,7 +10,7 @@ The answer has a shell command. It connects this computer to your emulator and r
 - Put the whole check into one script (install, start, wait, tap, screenshot, logcat) and give it to the command in place of "bash check.sh". That is much faster than a command per tap.
 - Copy the command exactly, on one line. It holds a key to this one emulator: do not write it into files, commits, messages or logs, and do not give it to anyone.
 - Run one such command at a time on an emulator. The next one may use the same line again.
-- Between commands the installed apps, their data and state and the files on the device stay. The connection does not: "adb forward", "adb reverse" and a running "adb logcat" end with the command.
+- Between commands the installed apps, their data and state and the files on the device stay. The connection does not: "adb forward", "adb reverse", a running "adb logcat" and every program your script leaves in the background end with the command.
 - "adb emu rotate" does not work there: call emulator_rotate between two commands to turn the screen.
 - The exit code is that of your command; 75 means that the emulator was not reached or was lost.
 - Limits: start the first command within 10 minutes; after each command the emulator waits 10 minutes for the next one; 60 minutes in all. After that it goes back to the pool with everything on it.

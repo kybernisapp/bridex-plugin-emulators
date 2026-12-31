@@ -17,6 +17,7 @@ const MESSAGES = new Map([
   ["TIMEOUT", "The emulator pool did not answer in time."],
   ["ABORTED", "The call to the emulator pool was stopped."],
   ["BAD_ANSWER", "The emulator pool gave an answer this plugin does not understand."],
+  ["LEASE_NOT_LISTED", "The emulator pool does not list your emulator now."],
   ["EXEC_INCOMPLETE", "The emulator pool ended the command's output without saying how the command ended."],
   // -------------------------------------------------------------------------
   ["ADMISSION_DENIED", "The rules of the emulator pool do not allow this request."],
@@ -257,15 +258,15 @@ export function createGateway({ url, token, callMs = CALL_MS, execMs = EXEC_MS }
     },
 
     /** Who the token is: `{ principal, name, role, via }`. */
-    async identity({ signal } = {}) {
-      const answer = await call("GET", "/v1/identity", { signal });
+    async identity({ signal, limitMs } = {}) {
+      const answer = await call("GET", "/v1/identity", { signal, limitMs });
       pick(answer, "role", isText);
       return answer;
     },
 
     /** The Android versions of the pool: `{ versions, defaultVersion? }`. */
-    async catalog({ signal } = {}) {
-      const platforms = pick(await call("GET", "/v1/catalog?platform=android", { signal }), "platforms", Array.isArray);
+    async catalog({ signal, limitMs } = {}) {
+      const platforms = pick(await call("GET", "/v1/catalog?platform=android", { signal, limitMs }), "platforms", Array.isArray);
       const android = platforms.find((p) => p?.platform === "android");
       if (!android) return { versions: [] };
       const versions = pick(android, "runtimes", (v) => Array.isArray(v) && v.every(isText));
