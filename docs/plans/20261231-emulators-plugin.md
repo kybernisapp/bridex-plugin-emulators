@@ -121,12 +121,14 @@
 - [x] run targeted tests - must pass before task 5
 
 ### Task 5: Time limit and restart
-- [ ] the deadline of a lease is its `createdAt` plus 60 minutes (constant): release it then; settle the job of a lease that ended by itself, waking nobody
-- [ ] on `activate` adopt own jobs from `ctx.jobs.pending()`: find the lease by `runId`, else send the same request again under the same `Idempotency-Key`; a queue job older than 2 hours is settled as failed; on `onShutdown` stop timers and waits, release nothing, wake nobody
-- [ ] write tests for the time limit: at minute 60, restart at minute 50 and at minute 70, a grant while the server was away, an emulator never picked up
-- [ ] write tests for reload 1 s and 119 s into a wait, restart with a queued, held and closing emulator, gateway restarted or away for a while
-- [ ] write tests with a crash after each step (tracked, sent, granted, woken): no emulator is lost, a wake may repeat only after a crash and never after an orderly reload
-- [ ] run targeted tests - must pass before task 6
+- [x] the deadline of a lease is its `createdAt` plus 60 minutes (constant): release it then; settle the job of a lease that ended by itself, waking nobody
+- [x] on `activate` adopt own jobs from `ctx.jobs.pending()`: find the lease by `runId`, else send the same request again under the same `Idempotency-Key`; a queue job older than 2 hours is settled as failed; on `onShutdown` stop timers and waits, release nothing, wake nobody
+- [x] write tests for the time limit: at minute 60, restart at minute 50 and at minute 70, a grant while the server was away, an emulator never picked up
+- [x] write tests for reload 1 s and 119 s into a wait, restart with a queued, held and closing emulator, gateway restarted or away for a while
+- [x] write tests with a crash after each step (tracked, sent, granted, woken): no emulator is lost, a wake may repeat only after a crash and never after an orderly reload
+- [x] ➕ a wake that has not started stays when its lease ends by itself (the agent was promised one); the agent's next open or close withdraws it, and an open without a version takes the same version again
+- [x] ➕ after a restart ask the gateway about the adopted requests one after the other, oldest first: which of them it has is not known, and only one of an instance can wait there
+- [x] run targeted tests - must pass before task 6
 
 ### Task 6: emulator_status and emulator_rotate
 - [ ] add `emulator_status`: the agent's own emulator with the minutes left, or its place in the queue, or neither
@@ -189,7 +191,7 @@
 
 **Plugin context used**: `ctx.config`, `ctx.log`, `ctx.z`, `ctx.registerTool({ name, description, schema, handler(args, call) })` with `call = { workspace, agent, runId, sessionKey, taskId }`, `ctx.registerCheck`, `ctx.needsConfig`, `ctx.onShutdown`, `ctx.wakeAgent({ workspace, agent, key, prompt, sessionKey })`, `ctx.withdrawWake({ workspace, agent, key })`, `ctx.jobs.track({ workspace, agent, taskId, sessionKey, runId, externalId, model, label })` → id, `ctx.jobs.settle(id, { status, result | error })`, `ctx.jobs.pending()`. Nothing else, so older instances work. A tool call may take up to about 170 s.
 
-**Jobs**: labels `emulators: queue <android>`, `emulators: lease <android>`, `emulators: closing`, all with `externalId` = the plugin's id `bx-<uuid>`, which is also the lease's `runId` and the request's `Idempotency-Key`. The queue job is tracked before the request is sent. Order on a grant: track the lease job, wake, settle the queue job. A crash between two steps may repeat a wake, never lose an emulator. `ctx.wakeAgent` merges a repeated key only while the earlier wake is pending.
+**Jobs**: labels `emulators: queue <android>`, `emulators: lease <android>`, `emulators: closing`, all with `externalId` = the plugin's id `bx-<uuid>`, which is also the lease's `runId` and the request's `Idempotency-Key`. `model` holds the Android version: after a restart a closing job needs it to send the same request again. The queue job is tracked before the request is sent. Order on a grant: track the lease job, wake, settle the queue job. A crash between two steps may repeat a wake, never lose an emulator. `ctx.wakeAgent` merges a repeated key only while the earlier wake is pending.
 
 **Gateway calls** (`Authorization: Bearer <token>`):
 

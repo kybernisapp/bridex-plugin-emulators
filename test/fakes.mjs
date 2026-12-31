@@ -140,6 +140,7 @@ export function createFakeCtx({ guard, config = {}, clock = createClock(), insta
   const shutdownHooks = [];
   let check = null;
   let hint = null;
+  let alive = true;
 
   const log = Object.fromEntries(
     ["debug", "info", "warn", "error"].map((level) => [
@@ -169,12 +170,14 @@ export function createFakeCtx({ guard, config = {}, clock = createClock(), insta
     /** Merges into a wake with the same key only while that one has not started. */
     wakeAgent(wake) {
       guard.check("a wake prompt", wake);
+      if (!alive) return;
       instance.wakeCalls.push({ ...wake });
       const waiting = instance.wakes.find((w) => sameWake(w, wake));
       if (waiting) waiting.prompt += `\n\n${wake.prompt}`;
       else instance.wakes.push({ ...wake });
     },
     withdrawWake(wake) {
+      if (!alive) return false;
       const at = instance.wakes.findIndex((w) => sameWake(w, wake));
       if (at >= 0) instance.wakes.splice(at, 1);
       return at >= 0;
@@ -182,6 +185,7 @@ export function createFakeCtx({ guard, config = {}, clock = createClock(), insta
     jobs: {
       track(job) {
         guard.check("a job", job);
+        if (!alive) return null;
         const { workspace, agent, taskId, sessionKey, runId, externalId, model = "", label = "" } = job;
         const id = `xj_${instance.jobs.length + 1}`;
         const createdAt = new Date(clock.now()).toISOString();
@@ -190,7 +194,7 @@ export function createFakeCtx({ guard, config = {}, clock = createClock(), insta
       },
       settle(id, outcome) {
         guard.check("a job", outcome);
-        const job = instance.jobs.find((j) => j.id === id);
+        const job = alive && instance.jobs.find((j) => j.id === id);
         if (job) Object.assign(job, { result: undefined, error: undefined }, outcome);
       },
       pending: () => instance.jobs.filter((j) => j.status === "running").map(({ status, result, error, ...row }) => row),
@@ -237,6 +241,12 @@ export function createFakeCtx({ guard, config = {}, clock = createClock(), insta
     },
     async shutdown() {
       for (const hook of shutdownHooks) await hook();
+    },
+    /** The server dies here: nothing the plugin still does reaches the instance. */
+    crash() {
+      alive = false;
+      // only ends the loops of the dead plugin, which a real crash ends by itself
+      for (const hook of shutdownHooks) hook();
     },
   };
 }
@@ -300,6 +310,12 @@ export async function createFakeGateway({ guard, clock = createClock(), devices 
      */
     fault(method, path, action, times = 1) {
       faults.push({ method, path, action, times });
+    },
+    /** It forgets requests and what it could replay; leases stay. */
+    restart() {
+      requests.clear();
+      replays.clear();
+      changed();
     },
     finishBoots() {
       gateway.holdBoots = false;
@@ -415,12 +431,13 @@ export async function createFakeGateway({ guard, clock = createClock(), devices 
           resolve();
         };
         const look = () => {
-          if (JSON.stringify(requestView(r)) !== before) done();
+          if (!requests.has(id) || JSON.stringify(requestView(r)) !== before) done();
         };
         const timer = clock.setTimeout(done, waitMs);
         waiters.add(look);
         closed.then(done);
       });
+    if (!requests.has(id)) throw new Refusal(404, "UNKNOWN_LEASE_REQUEST");
     return [200, requestView(r)];
   }
 

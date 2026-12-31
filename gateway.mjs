@@ -229,8 +229,8 @@ export function createGateway({ url, token, callMs = CALL_MS, execMs = EXEC_MS }
     },
 
     /** Leases of the whole instance; they have no `createdAt` and no `os`. */
-    async leases() {
-      return pick(await call("GET", "/v1/leases"), "leases", (v) => Array.isArray(v) && v.every(isLease));
+    async leases({ signal } = {}) {
+      return pick(await call("GET", "/v1/leases", { signal }), "leases", (v) => Array.isArray(v) && v.every(isLease));
     },
 
     async lease(id, { signal } = {}) {

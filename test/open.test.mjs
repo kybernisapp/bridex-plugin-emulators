@@ -306,9 +306,9 @@ describe("emulator_close", () => {
   });
 
   test("a lease that had ended", async (t) => {
-    const { say, clock } = await setup(t);
+    const { say, gateway } = await setup(t);
     await say("emulator_open");
-    await clock.advance(11 * MINUTE);
+    gateway.endLease(only(gateway.leases).id);
     assert.match(await say("emulator_close"), /already gone back/);
     assert.match(await say("emulator_close"), /nothing to close/);
   });

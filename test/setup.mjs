@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import activate from "../index.mjs";
-import { createClock, createFakeCtx, createFakeGateway, createGuard, until } from "./fakes.mjs";
+import { createClock, createFakeCtx, createFakeGateway, createGuard, createInstance, until } from "./fakes.mjs";
 
 export const MINUTE = 60_000;
 const COMMIT = "0123456789abcdef0123456789abcdef01234567";
@@ -17,11 +17,25 @@ export async function setup(t, options = {}) {
   guard.cleanup(() => rmSync(dir, { recursive: true, force: true }));
   writeFileSync(join(dir, "connect.mjs"), "// the connector\n");
   writeFileSync(join(dir, ".bridex-install.yaml"), `commit: ${COMMIT}\nrepo: https://github.com/example/plugin\n`);
-  const fake = createFakeCtx({ guard, clock, config: { url: gateway.url, token: gateway.token } });
-  guard.cleanup(() => fake.shutdown());
-  activate(fake.ctx, { dir, clock });
+  const instance = createInstance();
+  let fake;
+  /** Start the plugin, or start it again on the same instance; `prepare` may change its ctx first. */
+  const start = (prepare = () => {}) => {
+    const next = createFakeCtx({ guard, clock, instance, config: { url: gateway.url, token: gateway.token } });
+    prepare(next);
+    fake = next;
+    guard.cleanup(() => next.shutdown());
+    activate(next.ctx, { dir, clock });
+    return next;
+  };
+  const first = start(options.prepare);
 
   const say = async (...args) => (await fake.call(...args)).content[0].text;
+  /** The settings were saved, or the server was updated: an orderly end and a new start. */
+  const reload = async () => {
+    await fake.shutdown();
+    start();
+  };
   const jobs = () => fake.instance.jobs.map((j) => [j.label, j.status]);
   const calls = (method, path) => gateway.calls.filter((c) => c.method === method && path.test(c.path));
   /** Let time run in steps until the promise ends: the plugin pauses between its attempts. */
@@ -32,7 +46,7 @@ export async function setup(t, options = {}) {
     await until(async () => over || (await clock.advance(step), over), { what: "the call to end" });
     return promise;
   };
-  return { ...fake, guard, clock, gateway, say, jobs, calls, running };
+  return { ...first, guard, clock, gateway, say, jobs, calls, running, start, reload, shutdown: () => fake.shutdown(), crash: () => fake.crash() };
 }
 
 /** What the connect command hands to the connector. */
