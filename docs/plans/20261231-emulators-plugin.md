@@ -190,7 +190,7 @@
 
 ## Technical Details
 
-**Plugin context used**: `ctx.config`, `ctx.log`, `ctx.z`, `ctx.registerTool({ name, description, schema, handler(args, call) })` with `call = { workspace, agent, runId, sessionKey, taskId }`, `ctx.registerCheck`, `ctx.needsConfig`, `ctx.onShutdown`, `ctx.wakeAgent({ workspace, agent, key, prompt, sessionKey })`, `ctx.withdrawWake({ workspace, agent, key })`, `ctx.jobs.track({ workspace, agent, taskId, sessionKey, runId, externalId, model, label })` → id, `ctx.jobs.settle(id, { status, result | error })`, `ctx.jobs.pending()`. Nothing else, so instances from Bridex 0.1.1296 on work (the build that added `ctx.withdrawWake`). A tool call may take up to about 170 s.
+**Plugin context used**: `ctx.config`, `ctx.log`, `ctx.z`, `ctx.registerTool({ name, description, schema, handler(args, call) })` with `call = { workspace, agent, runId, sessionKey, taskId }`, `ctx.registerCheck`, `ctx.needsConfig`, `ctx.onShutdown`, `ctx.wakeAgent({ workspace, agent, key, prompt, sessionKey })`, `ctx.withdrawWake({ workspace, agent, key })`, `ctx.jobs.track({ workspace, agent, taskId, sessionKey, runId, externalId, model, label })` → id, `ctx.jobs.settle(id, { status, result | error })`, `ctx.jobs.pending()`. Nothing else, so instances from Bridex 0.1.1296 on have all of it (the build that added `ctx.withdrawWake`). The minimum is 0.1.2487 all the same: only from there on does an update without a restart of the server load the plugin's inner modules anew, not `index.mjs` alone. A tool call may take up to about 170 s.
 
 **Jobs**: labels `emulators: queue <android>`, `emulators: lease <android>`, `emulators: closing`, all with `externalId` = the plugin's id `bx-<uuid>`, which is also the lease's `runId` and the request's `Idempotency-Key`. `model` holds the Android version: after a restart a closing job needs it to send the same request again. The queue job is tracked before the request is sent. Order on a grant: track the lease job, wake, settle the queue job. A crash between two steps may repeat a wake, never lose an emulator. `ctx.wakeAgent` merges a repeated key only while the earlier wake is pending.
 
@@ -219,7 +219,7 @@ A body without `Content-Type: application/json` gets 415. Errors: `{"error":{"co
 
 **Jobs and tasks** (found in review in the source of Bridex, `runtime/idleResume.ts`): a running job with the task or run of an agent counts as something that will wake it, and a task left undone is then not resumed. The lease and closing jobs wake nobody, so they carry `taskId: null` and `runId: null`.
 
-**Tunnel**: WebSocket `GET /v1/leases/<id>/tunnel` with the key. One binary message per frame: tag byte, 4-byte big-endian connection number, payload; 65541 bytes at most.
+**Tunnel**: WebSocket `GET /v1/leases/<id>/tunnel` with the key. Off by default: `capabilities.tunnel.enabled` must be true on the gateway and on the computer with the emulator. One binary message per frame: tag byte, 4-byte big-endian connection number, payload; 65541 bytes at most.
 
 | Tag | Name | Sent by | Payload |
 |---|---|---|---|

@@ -104,6 +104,13 @@ describe("the adb of PATH", () => {
     assert.equal(adb.path, join(root, "bin2", "adb"));
   });
 
+  test("is passed over when the system cannot start it at all", async (t) => {
+    const { bin, run, served } = await setup(t);
+    writeFileSync(join(bin, "adb"), "", { mode: 0o755 });
+    assert.match((await run()).path, /bridex-emulators\/adb-/);
+    assert.equal(served.requests.length, 2);
+  });
+
   test("has 5 s to answer", () => assert.equal(ADB_TIMES.answerMs, 5000));
 });
 
@@ -152,6 +159,15 @@ describe("the pinned adb", () => {
     rmSync(adb.path);
     assert.deepEqual(await run(), adb);
     assert.ok(existsSync(adb.path));
+    assert.equal(cached().length, 1);
+  });
+
+  test("an empty one in the cache is replaced", async (t) => {
+    const { run, cached } = await setup(t);
+    const adb = await run();
+    writeFileSync(adb.path, "");
+    assert.deepEqual(await run(), adb);
+    assert.ok(statSync(adb.path).size > 0);
     assert.equal(cached().length, 1);
   });
 

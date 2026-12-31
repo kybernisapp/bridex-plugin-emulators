@@ -45,19 +45,38 @@ data. One line on stderr says why.
 
 ## Setup
 
-You need Bridex 0.1.1296 or newer (the plugin uses `ctx.withdrawWake`) and a
-Simlock gateway (built for version 0.13.0) with at least one computer that runs
+You need Bridex 0.1.2487 or newer (an older one keeps parts of the old version in
+memory when the plugin is updated without a restart of the server) and a Simlock
+gateway (built for version 0.13.0) with at least one computer that runs
 Android emulators, at an `https://` address that both the Bridex server and the
 agents can reach.
 
-1. **Make a token** on the gateway, one for each Bridex instance, with the role
+1. **Turn on tunnels.** They are off by default in Simlock, and the connector
+   reaches the emulator through one. On the gateway:
+
+   ```sh
+   simlock --gateway config set capabilities.tunnel.enabled true
+   ```
+
+   and on every computer that runs Android emulators:
+
+   ```sh
+   simlock config set capabilities.tunnel.enabled true
+   simlock daemon restart
+   ```
+
+   The gateway takes the value with its restart in step 3. The plugin's check
+   cannot see this setting: without it `emulator_open` works, but every command
+   ends with 75 and "There was no connection to the emulator for 60 seconds."
+
+2. **Make a token** on the gateway, one for each Bridex instance, with the role
    `agent`. The secret is shown once. A token without `--expires-in` never expires.
 
    ```sh
    simlock --gateway token create --role agent --label team-a
    ```
 
-2. **Raise `lease.maxPerRequester`** on the gateway. To the gateway a whole Bridex
+3. **Raise `lease.maxPerRequester`** on the gateway. To the gateway a whole Bridex
    instance is one requester, and the default is 1: one emulator for all its
    agents together. A waiting request counts too, so set it at least one higher
    than the number of emulators in the pool: only below the limit is an agent
@@ -70,16 +89,16 @@ agents can reach.
    simlock --gateway daemon start
    ```
 
-   The new value holds after the restart. An agent at the limit is told to try
+   The new values hold after the restart. An agent at the limit is told to try
    again in a few minutes; it is not queued.
 
-3. **Install the plugin** from the catalog (Settings → Plugins → Catalog) or from
+4. **Install the plugin** from the catalog (Settings → Plugins → Catalog) or from
    its public `https://github.com/<owner>/<repo>` address with
    `plugin_admin install_git`. Copying the folder by hand is not enough: the
    installer notes the repository and the commit, and agents download the
    connector from there. For the same reason the repository must be public.
 
-4. **Set the address and the token** in Settings → Plugins, or in `bridex.yaml`:
+5. **Set the address and the token** in Settings → Plugins, or in `bridex.yaml`:
 
    ```yaml
    plugins:
@@ -89,7 +108,7 @@ agents can reach.
          token: ${EMULATORS_TOKEN}
    ```
 
-5. **Run the plugin's check** in Settings → Plugins. It names the Android versions
+6. **Run the plugin's check** in Settings → Plugins. It names the Android versions
    of the pool.
 
 ### What the agent's computer needs
@@ -206,7 +225,7 @@ or commit messages.
 3. Commit, and push to the public repository. The commit must be there before
    anyone installs it: agents download `connect.mjs` at exactly this commit.
 4. Put the new `version` and the full 40-digit `commit` into the plugin's entry in
-   the catalog, with `min_bridex: 0.1.1296`; raise that when the plugin starts to
+   the catalog, with `min_bridex: 0.1.2487`; raise that when the plugin starts to
    use a newer part of `ctx`. An instance takes the new commit at its next start or
    when someone updates the plugin in Settings → Plugins. One that installed from
    the address runs `plugin_admin install_git` again.

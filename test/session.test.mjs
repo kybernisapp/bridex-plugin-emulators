@@ -38,6 +38,15 @@ describe("the session", () => {
     assert.equal((await inside({ args: ["--", FAKE_ADB] })).code, 126);
   });
 
+  test("a program the system refuses at once gives 126 and its name, not a lost emulator", async (t) => {
+    const { inside, bin, released, nothingLeft } = await setup(t);
+    // for these errors spawn throws and gives no event
+    const file = join(bin, "adb", "x");
+    assert.deepEqual(await inside({ args: ["--", file] }), { code: 126, errors: [`emulator: cannot run ${file} (ENOTDIR)`] });
+    assert.equal(released(), false);
+    await nothingLeft();
+  });
+
   test("variables that lead adb elsewhere do not count", async (t) => {
     const { run } = await setup(t);
     const elsewhere = { ADB_SERVER_SOCKET: "tcp:10.0.0.1:1", ANDROID_ADB_SERVER_ADDRESS: "10.0.0.1", ANDROID_ADB_SERVER_PORT: "1", ANDROID_SERIAL: "other" };

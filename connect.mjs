@@ -456,7 +456,11 @@ const USE_PATH = "Put adb (Android platform-tools) into PATH.";
 /** Run a program; gives its output, or null when it fails or takes too long. */
 const output = (file, args, { env, timeout, signal }) =>
   new Promise((resolve) => {
-    execFile(file, args, { env, timeout, signal, killSignal: "SIGKILL" }, (error, stdout) => resolve(error ? null : stdout));
+    try {
+      execFile(file, args, { env, timeout, signal, killSignal: "SIGKILL" }, (error, stdout) => resolve(error ? null : stdout));
+    } catch {
+      resolve(null); // Node throws some errors of the start, such as ENOEXEC for a program of another processor
+    }
   });
 
 /** The programs of that name in `PATH`, in its order. */
@@ -648,13 +652,20 @@ function supervise() {
     if (ending) return;
     if (rest.folder) return void (folder = rest.folder);
     if (rest.signal) return void (groups.has(last) && signalGroup(last, rest.signal));
-    const child = spawn(file, args, { env, detached: true, stdio: quiet ? "ignore" : "inherit" });
+    const failed = ({ code }) => tell({ id, end: { error: code ?? "UNKNOWN" } });
+    last = undefined;
+    let child;
+    try {
+      child = spawn(file, args, { env, detached: true, stdio: quiet ? "ignore" : "inherit" });
+    } catch (e) {
+      return failed(e); // ENOENT and a few others come as an event, the rest is thrown
+    }
     last = child.pid;
     if (child.pid) {
       groups.add(child.pid);
       tell({ id, pid: child.pid });
     }
-    child.on("error", ({ code }) => tell({ id, end: { error: code ?? "UNKNOWN" } }));
+    child.on("error", failed);
     child.on("exit", (code, signal) => {
       if (!signalGroup(child.pid, 0)) groups.delete(child.pid); // the number may be used again
       tell({ id, end: { code, signal } });
