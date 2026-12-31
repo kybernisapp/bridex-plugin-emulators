@@ -5,6 +5,7 @@
  */
 import { createServer } from "node:http";
 import { randomBytes } from "node:crypto";
+import { WebSocketServer } from "ws";
 import { z } from "zod";
 
 const turn = () => new Promise((resolve) => setImmediate(resolve));
@@ -90,6 +91,7 @@ function* readings(text) {
 export function createGuard(t) {
   const secrets = new Map();
   const leaks = [];
+  const mistakes = [];
   const cleanups = [];
   const guard = {
     leaks,
@@ -107,7 +109,11 @@ export function createGuard(t) {
             if (!leaks.includes(leak)) leaks.push(leak);
           }
     },
+    /** The connector broke the tunnel's protocol. */
+    mistake: (text) => void mistakes.push(text),
+    mistakes,
     assertClean() {
+      if (mistakes.length) throw new Error(`against the protocol: ${mistakes.join("; ")}`);
       if (leaks.length) throw new Error(`leaked: ${leaks.join("; ")}`);
     },
   };
@@ -251,6 +257,132 @@ export function createFakeCtx({ guard, config = {}, clock = createClock(), insta
   };
 }
 
+// -- tunnel -----------------------------------------------------------------
+
+const WINDOW = 262144;
+const HELLO_BYTES = Buffer.concat([
+  Buffer.from([0x01, 0, 0, 0, 0]),
+  Buffer.from('{"tunnels":[{"kind":"emulator","emulatorPort":"adb"}]}'),
+]);
+const OPEN_TEXT = '{"kind":"emulator","emulatorPort":"adb"}';
+
+/** A frame as the documentation writes it down; the connector has code of its own for this. */
+export function tunnelFrame(tag, connection, payload = "") {
+  const head = Buffer.alloc(5);
+  head.writeUInt8(tag, 0);
+  head.writeUInt32BE(connection, 1);
+  return Buffer.concat([head, Buffer.from(payload)]);
+}
+
+/**
+ * The worker's end of one tunnel. It checks every frame of the connector and
+ * reports what is against the protocol as a mistake of the test's guard.
+ * @param {(connection: object) => void} onOpen gets each connection the
+ *   connector opens: `{ id, received, onData, autoCredit, creditFor(n), send(bytes), sent, end(), reset(), state }`
+ */
+function workerTunnel(ws, { guard, onOpen, refusal, silent }) {
+  const tunnel = { ws, frames: [], connections: [], ready: false, raw: (bytes) => ws.send(bytes) };
+  let lastId = 0;
+  const wrong = (text) => {
+    guard.mistake(text);
+    ws.close(1002);
+  };
+
+  function openConnection(id) {
+    let credit = WINDOW; // what this side may still send
+    let window = WINDOW; // what the connector may still send
+    let waiting = [];
+    const c = {
+      id,
+      state: "open",
+      received: 0,
+      sent: 0,
+      autoCredit: true,
+      onData: () => {},
+      creditFor(count) {
+        window += count;
+        const bytes = Buffer.alloc(4);
+        bytes.writeUInt32BE(count);
+        ws.send(tunnelFrame(0x04, id, bytes));
+      },
+      send(bytes) {
+        waiting.push(Buffer.from(bytes));
+        c.pump();
+      },
+      pump() {
+        while (waiting.length && credit > 0 && c.state === "open") {
+          const [first] = waiting;
+          const part = first.subarray(0, Math.min(65536, credit));
+          if (part.length === first.length) waiting.shift();
+          else waiting[0] = first.subarray(part.length);
+          credit -= part.length;
+          c.sent += part.length;
+          ws.send(tunnelFrame(0x03, id, part));
+        }
+      },
+      end: () => ws.send(tunnelFrame(0x05, id)),
+      reset(reason = "gone") {
+        c.state = "reset";
+        ws.send(tunnelFrame(0x06, id, JSON.stringify({ reason })));
+      },
+      take(tag, payload) {
+        if (tag === 0x03) {
+          window -= payload.length;
+          if (window < 0) return wrong(`more data than the credit allows on connection ${id}`);
+          c.received += payload.length;
+          c.onData(payload);
+          if (c.autoCredit) c.creditFor(payload.length);
+        } else if (tag === 0x04) {
+          credit += payload.readUInt32BE();
+          if (credit > WINDOW) return wrong(`credit for bytes that were never sent on connection ${id}`);
+          c.pump();
+        } else {
+          c.state = tag === 0x05 ? "ended" : "reset";
+        }
+      },
+    };
+    return c;
+  }
+
+  ws.on("message", (data, isBinary) => {
+    if (!isBinary || data.length < 5) return wrong("a message that is no frame");
+    tunnel.frames.push(data.length > 200 ? data.subarray(0, 200) : data);
+    if (tunnel.frames.length === 1) {
+      if (!data.equals(HELLO_BYTES)) return wrong("the first frame is not HELLO");
+      if (refusal) {
+        ws.send(tunnelFrame(0x82, 0, JSON.stringify(refusal)));
+        return ws.close(4003);
+      }
+      if (silent) return;
+      tunnel.ready = true;
+      return ws.send(tunnelFrame(0x81, 0, data.subarray(5)));
+    }
+    if (!tunnel.ready) return wrong("a frame before READY");
+    const tag = data[0];
+    const id = data.readUInt32BE(1);
+    const payload = data.subarray(5);
+    if (payload.length > 65536) return wrong("a frame above the size limit");
+    if (tag === 0x02) {
+      if (id % 2 !== 0 || id <= lastId) return wrong(`connection number ${id} after ${lastId}`);
+      if (payload.toString() !== OPEN_TEXT) return wrong("OPEN for something else");
+      lastId = id;
+      const c = openConnection(id);
+      tunnel.connections.push(c);
+      return onOpen(c);
+    }
+    const c = tunnel.connections.find((one) => one.id === id);
+    if (!c || ![0x03, 0x04, 0x05, 0x06].includes(tag)) return wrong(`frame ${tag} for connection ${id}`);
+    if (c.state !== "open") {
+      // frames that crossed a RESET of this side are fine
+      if (c.state === "ended") wrong(`frame ${tag} after the end of connection ${id}`);
+      return;
+    }
+    c.take(tag, payload);
+  });
+  ws.on("error", () => {});
+  return tunnel;
+}
+
 // -- gateway ----------------------------------------------------------------
 
 /** An answer other than success; `note` is the gateway's own text, which must not get out. */
@@ -301,6 +433,22 @@ export async function createFakeGateway({ guard, clock = createClock(), devices 
     devices,
     /** true: a request stays at `booting` until `finishBoots` */
     holdBoots: false,
+    /** Every tunnel that was opened, the closed ones too. */
+    tunnels: [],
+    /** What the emulator does with a new connection; it sends everything back. */
+    onOpen: (c) => void (c.onData = (bytes) => c.send(bytes)),
+    /** `{ code, message }`: the worker answers HELLO with REFUSED */
+    refuseTunnels: null,
+    /** true: the worker never answers HELLO */
+    silentTunnels: false,
+    dropTunnels(code) {
+      for (const { ws } of gateway.tunnels) code ? ws.close(code) : ws.terminate();
+    },
+    /** Take back a one-device key; the lease stays. */
+    revokeKey(key) {
+      keys.delete(key);
+      for (const tunnel of gateway.tunnels) if (tunnel.key === key) tunnel.ws.close(4003);
+    },
     /** What exec does: `{ exitCode, output }`, or `{ chunks }` with the raw pieces of the stream. */
     onExec: () => ({ exitCode: 0, output: [["stdout", "OK\n"]] }),
     /**
@@ -335,6 +483,7 @@ export async function createFakeGateway({ guard, clock = createClock(), devices 
       leases.delete(id);
       // a key dies with its lease
       for (const [key, leaseId] of keys) if (leaseId === id) keys.delete(key);
+      for (const tunnel of gateway.tunnels) if (tunnel.leaseId === id) tunnel.ws.close(4001);
       changed();
     },
     /** A lease of another agent of the same instance. */
@@ -503,6 +652,20 @@ export async function createFakeGateway({ guard, clock = createClock(), devices 
     ["GET", /^\/v1\/catalog$/, () => [200, { platforms: [{ platform: "android", models: ["pixel"], runtimes: versions, defaultRuntime: versions[0] }] }]],
   ];
 
+  /** Who calls, by its bearer token. */
+  function caller(headers) {
+    const given = /^Bearer (.+)$/.exec(headers.authorization ?? "")?.[1];
+    const scope = keys.get(given);
+    return { given, scope, as: given === token ? "pool" : scope ? "key" : "nobody" };
+  }
+
+  function takeFault(method, pathname) {
+    const at = faults.findIndex((f) => f.method === method && f.path.test(pathname));
+    const { action } = at >= 0 ? faults[at] : {};
+    if (action && --faults[at].times === 0) faults.splice(at, 1);
+    return action;
+  }
+
   async function handle(req, res) {
     const { pathname, searchParams: query } = new URL(req.url, "http://gateway");
     const { method, headers } = req;
@@ -512,9 +675,7 @@ export async function createFakeGateway({ guard, clock = createClock(), devices 
     guard.check("the address of a request", req.url);
     guard.check("the body of a request", text);
 
-    const given = /^Bearer (.+)$/.exec(headers.authorization ?? "")?.[1];
-    const scope = keys.get(given);
-    const as = given === token ? "pool" : scope ? "key" : "nobody";
+    const { scope, as } = caller(headers);
     const isJson = /^application\/json\b/.test(headers["content-type"] ?? "");
     let body = {};
     let broken = false;
@@ -525,9 +686,7 @@ export async function createFakeGateway({ guard, clock = createClock(), devices 
     }
     calls.push({ method, path: pathname, body, as });
 
-    const at = faults.findIndex((f) => f.method === method && f.path.test(pathname));
-    const { action } = at >= 0 ? faults[at] : {};
-    if (action && --faults[at].times === 0) faults.splice(at, 1);
+    const action = takeFault(method, pathname);
     if (action === "drop") return void req.socket.destroy();
     if (action === "hang") return;
     if (action && action !== "lose" && !action.until) {
@@ -576,10 +735,35 @@ export async function createFakeGateway({ guard, clock = createClock(), devices 
       res.end();
     });
   });
+  const upgrades = new WebSocketServer({ noServer: true });
+  const upgraded = new Set();
+  server.on("upgrade", (req, socket, head) => {
+    upgraded.add(socket);
+    socket.on("close", () => upgraded.delete(socket));
+    socket.on("error", () => {});
+    const { pathname } = new URL(req.url, "http://gateway");
+    guard.check("the address of a request", req.url);
+    const { given, scope, as } = caller(req.headers);
+    calls.push({ method: "GET", path: pathname, body: {}, as });
+    const refuse = (status) => socket.end(`HTTP/1.1 ${status} No\r\nContent-Length: 0\r\nConnection: close\r\n\r\n`);
+    const action = takeFault("GET", pathname);
+    if (action === "drop") return void socket.destroy();
+    if (action === "hang") return;
+    if (action) return void refuse(action.status);
+    const id = decodeURIComponent(/^\/v1\/leases\/([^/]+)\/tunnel$/.exec(pathname)?.[1] ?? "");
+    if (as === "nobody") return void refuse(401);
+    if (scope && scope !== id) return void refuse(403);
+    if (!leases.has(id)) return void refuse(404);
+    upgrades.handleUpgrade(req, socket, head, (ws) => {
+      const tunnel = workerTunnel(ws, { guard, onOpen: (c) => gateway.onOpen(c), refusal: gateway.refuseTunnels, silent: gateway.silentTunnels });
+      gateway.tunnels.push(Object.assign(tunnel, { key: given, leaseId: id }));
+    });
+  });
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
   gateway.url = `http://127.0.0.1:${server.address().port}`;
   guard.cleanup(async () => {
     server.closeAllConnections();
+    for (const socket of upgraded) socket.destroy();
     await new Promise((resolve) => server.close(resolve));
   });
   return gateway;

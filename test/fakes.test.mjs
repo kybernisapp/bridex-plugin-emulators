@@ -48,6 +48,17 @@ describe("the guard", () => {
       await assert.rejects(end, /leaked: the pool's token/);
     });
 
+  test("a breach of the tunnel's protocol fails the test", async () => {
+    const { guard, end } = looseGuard();
+    const gateway = await createFakeGateway({ guard });
+    const { id } = gateway.occupy();
+    const ws = new WebSocket(`${gateway.url.replace("http", "ws")}/v1/leases/${id}/tunnel`, { headers: { Authorization: `Bearer ${gateway.token}` } });
+    await new Promise((resolve) => ws.addEventListener("open", resolve));
+    ws.send(Buffer.from([0x03, 0, 0, 0, 2, 1]));
+    await new Promise((resolve) => ws.addEventListener("close", resolve));
+    await assert.rejects(end, /against the protocol: the first frame is not HELLO/);
+  });
+
   test("allows the one-device key in the answer of emulator_open only", async () => {
     const { guard, end } = looseGuard();
     const { ctx, call } = createFakeCtx({ guard });

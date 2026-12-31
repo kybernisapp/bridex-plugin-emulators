@@ -138,14 +138,14 @@
 - [x] run targeted tests - must pass before task 7
 
 ### Task 7: Connector, the tunnel
-- [ ] make `connect.mjs` (no imports but `node:`) export `createTunnel`, `ensureAdb` and `runSession` with the clock, intervals, pins and folders as parameters, so tests need no real minutes; `main()` runs only when the file itself is started, also through a link
-- [ ] write the tunnel client for the frames under Technical Details: one WebSocket and a listener on `127.0.0.1` with a free port. An `adb` server keeps one connection per device, so there is one at a time: a new one resets the one before and takes the next even number; END or RESET from the worker closes the local socket, a closed local socket sends RESET
-- [ ] honour flow control both ways: send only within the credit, grant credit after the local socket took the bytes, pause the local socket otherwise
-- [ ] when the socket drops, reconnect with a growing pause for at most 60 s; `WebSocket` hides the HTTP status, so after a failed upgrade ask `GET /v1/leases/<id>` with the key: 401, 403 and 404 end it, 503 and network errors go on; stop on 4001 and 4003
-- [ ] add the tunnel endpoint to the fake gateway, with frame tests written from the documented bytes
-- [ ] write tests: 20 MB both ways with a slow reader, a second connection replaces the first, frames at the size limit, a dropped socket that comes back
-- [ ] write tests for REFUSED, tunnels switched off for good, a lease that ended while disconnected, a revoked key, a malformed frame
-- [ ] run targeted tests - must pass before task 8
+- [x] make `connect.mjs` (no imports but `node:`) export `createTunnel`, `ensureAdb` and `runSession` with the clock, intervals, pins and folders as parameters, so tests need no real minutes; `main()` runs only when the file itself is started, also through a link
+- [x] write the tunnel client for the frames under Technical Details: one WebSocket and a listener on `127.0.0.1` with a free port. An `adb` server keeps one connection per device, so there is one at a time: a new one resets the one before and takes the next even number; END or RESET from the worker closes the local socket, a closed local socket sends RESET
+- [x] honour flow control both ways: send only within the credit, grant credit after the local socket took the bytes, pause the local socket otherwise
+- [x] when the socket drops, reconnect with a growing pause for at most 60 s; `WebSocket` hides the HTTP status, so after a failed upgrade ask `GET /v1/leases/<id>` with the key: 401, 403 and 404 end it, 503 and network errors go on; stop on 4001 and 4003
+- [x] add the tunnel endpoint to the fake gateway, with frame tests written from the documented bytes
+- [x] write tests: 20 MB both ways with a slow reader, a second connection replaces the first, frames at the size limit, a dropped socket that comes back
+- [x] write tests for REFUSED, tunnels switched off for good, a lease that ended while disconnected, a revoked key, a malformed frame
+- [x] run targeted tests - must pass before task 8
 
 ### Task 8: Connector, getting adb
 - [ ] use the `adb` of `PATH` when `adb version` answers within 5 s (a program for another processor does not)
@@ -226,6 +226,8 @@ A body without `Content-Type: application/json` gets 415. Errors: `{"error":{"co
 | `0x06` | RESET | both | closes the connection; from the worker `{reason}` |
 
 Each direction starts with a window of 262144 bytes. Close codes: 4001 the lease or key ended, 4003 refused or revoked, 1001 the gateway stopped, 1011 the lease's worker stopped answering.
+
+**`WebSocket` of Node** (measured in Task 7 with 22.14.0, 22.22.1 and 26.8.1): after a failed upgrade Node 22 sends only `error`, Node 26 `error` and `close`; Node 26 repeats an upgrade once by itself after a 401. The connector takes either event as the end of an attempt.
 
 **Connect command**: `connect.mjs` is fetched with `curl` from `https://raw.githubusercontent.com/<owner>/<repo>/<commit>/connect.mjs` into `${XDG_CACHE_HOME:-$HOME/.cache}/bridex-emulators/connect-<first 12 digits of its SHA-256>.mjs`, checked against the full SHA-256 that the plugin takes from its own copy, before every start and not only after the download, and started as `EMULATOR_ACCESS='<base64url JSON: url, lease, key, until>' node <file> [--close] -- <command>`. The cache folder has mode 700. `until` is the lease's deadline, so the 60 minutes hold while the server is away. The answer shows the command with `bash check.sh`. The download and the check run in a fixed `sh -c` script that gets address and hash as arguments, so nothing leaks into the agent's shell; it hides the key from the programs it runs and ends with 75 when the connector could not be started.
 
