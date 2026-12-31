@@ -91,13 +91,14 @@
 - [x] run targeted tests - must pass before task 2
 
 ### Task 2: Settings, health check and the connect command
-- [ ] create `plugin.yaml`: `name: emulators`, `version` equal to `package.json`, `kind: integration`, `config_schema` with `url` and `token` (`secret: true`), both required
-- [ ] create `index.mjs` with `activate(ctx)`: `needsConfig` when a setting is empty or the plugin was not installed by the installer (no `repo` and `commit`), `registerCheck` that calls identity and catalog and names the Android versions, `onShutdown`
-- [ ] create a stub `connect.mjs` that prints one line and exits 1; tasks 6 to 10 fill it. `activate` computes its SHA-256 from the file
-- [ ] create `command.mjs`: `installedSource(dir)` reads `.bridex-install.yaml` and accepts only `https://github.com/<owner>/<repo>` and a 40-digit commit; `connectorUrl(source)`; `connectCommand({ sourceUrl, sha256, access })` returns the one-line shell command described under Technical Details with every value quoted
-- [ ] write tests for the settings: missing, wrong token, unreachable gateway, good, missing install data, equal versions
-- [ ] write tests that run the command in `sh` with a local file server: first download, second run from the cache, two at once, wrong hash refused, a changed cached file replaced, a link in its place refused, HOME with a space, shell characters in the source refused
-- [ ] run targeted tests - must pass before task 3
+- [x] create `plugin.yaml`: `name: emulators`, `version` equal to `package.json`, `kind: integration`, `config_schema` with `url` and `token` (`secret: true`), both required
+- [x] create `index.mjs` with `activate(ctx)`: `needsConfig` when a setting is empty or the plugin was not installed by the installer (no `repo` and `commit`), `registerCheck` that calls identity and catalog and names the Android versions, `onShutdown`
+- [x] create a stub `connect.mjs` that prints one line and exits 1; tasks 6 to 10 fill it. `activate` computes its SHA-256 from the file
+- [x] create `command.mjs`: `installedSource(dir)` reads `.bridex-install.yaml` and accepts only `https://github.com/<owner>/<repo>` and a 40-digit commit; `connectorUrl(source)`; `connectCommand({ sourceUrl, sha256, access })` returns the one-line shell command described under Technical Details with every value quoted
+- [x] write tests for the settings: missing, wrong token, unreachable gateway, good, missing install data, equal versions
+- [x] write tests that run the command in `sh` with a local file server: first download, second run from the cache, two at once, wrong hash refused, a changed cached file replaced, a link in its place refused, HOME with a space, shell characters in the source refused
+- [x] ➕ resolve `${NAME}` references in the settings: Bridex keeps a `secret: true` value in its credentials store and hands the plugin the reference
+- [x] run targeted tests - must pass before task 3
 
 ### Task 3: emulator_open and emulator_close
 - [ ] add `emulator_open { android?: string }`: make a random id `bx-<uuid>`, track the job `emulators: queue <android>` with it as `externalId`, then send the request with that id as `runId` and `Idempotency-Key`, TTL 10 minutes, label `<workspace>/<agent>` cut to 64 printable characters; on a grant track `emulators: lease <android>` with the same id, settle the queue job, make a handover key and answer with the command, a two-line example and the time limits
@@ -224,7 +225,7 @@ A body without `Content-Type: application/json` gets 415. Errors: `{"error":{"co
 
 Each direction starts with a window of 262144 bytes. Close codes: 4001 the lease or key ended, 4003 refused or revoked, 1001 the gateway stopped, 1011 the lease's worker stopped answering.
 
-**Connect command**: `connect.mjs` is fetched with `curl` from `https://raw.githubusercontent.com/<owner>/<repo>/<commit>/connect.mjs` into `${XDG_CACHE_HOME:-$HOME/.cache}/bridex-emulators/connect-<first 12 digits of its SHA-256>.mjs`, checked against the full SHA-256 that the plugin takes from its own copy, before every start and not only after the download, and started as `EMULATOR_ACCESS='<base64url JSON: url, lease, key, until>' node <file> [--close] -- <command>`. The cache folder has mode 700. `until` is the lease's deadline, so the 60 minutes hold while the server is away. The answer shows the command with `bash check.sh`.
+**Connect command**: `connect.mjs` is fetched with `curl` from `https://raw.githubusercontent.com/<owner>/<repo>/<commit>/connect.mjs` into `${XDG_CACHE_HOME:-$HOME/.cache}/bridex-emulators/connect-<first 12 digits of its SHA-256>.mjs`, checked against the full SHA-256 that the plugin takes from its own copy, before every start and not only after the download, and started as `EMULATOR_ACCESS='<base64url JSON: url, lease, key, until>' node <file> [--close] -- <command>`. The cache folder has mode 700. `until` is the lease's deadline, so the 60 minutes hold while the server is away. The answer shows the command with `bash check.sh`. The download and the check run in a fixed `sh -c` script that gets address and hash as arguments, so nothing leaks into the agent's shell; it hides the key from the programs it runs and ends with 75 when the connector could not be started.
 
 **Pinned adb** (addresses and hashes of the main files checked on 2026-12-31, the rest taken from Debian's package index; Debian files from `https://snapshot.debian.org/archive/debian/20261215T000000Z/`):
 

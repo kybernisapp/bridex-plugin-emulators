@@ -254,15 +254,15 @@ export function createGateway({ url, token, callMs = CALL_MS, execMs = EXEC_MS }
     },
 
     /** Who the token is: `{ principal, name, role, via }`. */
-    async identity() {
-      const answer = await call("GET", "/v1/identity");
+    async identity({ signal } = {}) {
+      const answer = await call("GET", "/v1/identity", { signal });
       pick(answer, "role", isText);
       return answer;
     },
 
     /** The Android versions of the pool: `{ versions, defaultVersion? }`. */
-    async catalog() {
-      const platforms = pick(await call("GET", "/v1/catalog?platform=android"), "platforms", Array.isArray);
+    async catalog({ signal } = {}) {
+      const platforms = pick(await call("GET", "/v1/catalog?platform=android", { signal }), "platforms", Array.isArray);
       const android = platforms.find((p) => p?.platform === "android");
       if (!android) return { versions: [] };
       const versions = pick(android, "runtimes", (v) => Array.isArray(v) && v.every(isText));
