@@ -101,14 +101,14 @@
 - [x] run targeted tests - must pass before task 3
 
 ### Task 3: emulator_open and emulator_close
-- [ ] add `emulator_open { android?: string }`: make a random id `bx-<uuid>`, track the job `emulators: queue <android>` with it as `externalId`, then send the request with that id as `runId` and `Idempotency-Key`, TTL 10 minutes, label `<workspace>/<agent>` cut to 64 printable characters; on a grant track `emulators: lease <android>` with the same id, settle the queue job, make a handover key and answer with the command, a two-line example and the time limits
-- [ ] an agent that already holds an emulator: renew it to 10 minutes (never past its deadline) and answer with a fresh key and command; when the lease is gone, settle its job and make a new request in the same call; another Android version is refused with the advice to close first
-- [ ] hold the agent's lock only while state changes, not while waiting: a second open joins the running wait, a close interrupts it; one deadline of 150 s covers a whole tool call
-- [ ] add `emulator_close`: release, settle the job, say so when there was nothing to close; only the agent's own emulator can be closed
-- [ ] write the tool descriptions as the agent's only instruction: when to use it, put the whole check in one script, one command at a time on an emulator, `--close` for background jobs, what survives between commands, never copy the key elsewhere
-- [ ] write tests for the grant, reopening with 5 s left and after the lease ended, two opens at once, two agents, two workspaces with agents of the same name, close
-- [ ] write tests for errors: unknown Android version lists the available ones, gateway down, a lost answer to the request (the replay finds the same one), limit per requester reached, a grant whose handover fails is released
-- [ ] run targeted tests - must pass before task 4
+- [x] add `emulator_open { android?: string }`: make a random id `bx-<uuid>`, track the job `emulators: queue <android>` with it as `externalId`, then send the request with that id as `runId` and `Idempotency-Key`, TTL 10 minutes, label `<workspace>/<agent>` cut to 64 printable characters; on a grant track `emulators: lease <android>` with the same id, settle the queue job, make a handover key and answer with the command, a two-line example and the time limits
+- [x] an agent that already holds an emulator: renew it to 10 minutes (never past its deadline) and answer with a fresh key and command; when the lease is gone, settle its job and make a new request in the same call; another Android version is refused with the advice to close first
+- [x] hold the agent's lock only while state changes, not while waiting: a second open joins the running wait, a close interrupts it; one deadline of 150 s covers a whole tool call
+- [x] add `emulator_close`: release, settle the job, say so when there was nothing to close; only the agent's own emulator can be closed
+- [x] write the tool descriptions as the agent's only instruction: when to use it, put the whole check in one script, one command at a time on an emulator, `--close` for background jobs, what survives between commands, never copy the key elsewhere
+- [x] write tests for the grant, reopening with 5 s left and after the lease ended, two opens at once, two agents, two workspaces with agents of the same name, close
+- [x] write tests for errors: unknown Android version lists the available ones, gateway down, a lost answer to the request (the replay finds the same one), limit per requester reached, a grant whose handover fails is released
+- [x] run targeted tests - must pass before task 4
 
 ### Task 4: Queue, wake-up and closing
 - [ ] after 120 s of waiting answer with the place in the queue and "end your run, you will be woken"; the job exists already, only the answer changes

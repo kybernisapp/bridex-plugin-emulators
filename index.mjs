@@ -11,6 +11,8 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { connectorUrl, installedSource } from "./command.mjs";
 import { createGateway } from "./gateway.mjs";
+import { createPool } from "./pool.mjs";
+import { registerTools } from "./tools.mjs";
 
 // Bridex gives a check 15 s; ours must end first to say what is wrong
 const CHECK_MS = 10_000;
@@ -22,8 +24,9 @@ const setting = (value) => String(value ?? "").replace(/\$\{([A-Z0-9_]+)\}/g, (_
  * @param {object} ctx the plugin context of Bridex, which passes nothing else
  * @param {object} [options] for tests
  * @param {string} [options.dir] the folder the plugin is installed in
+ * @param {{ now, setTimeout, clearTimeout }} [options.clock]
  */
-export default function activate(ctx, { dir = dirname(fileURLToPath(import.meta.url)) } = {}) {
+export default function activate(ctx, { dir = dirname(fileURLToPath(import.meta.url)), clock } = {}) {
   const url = setting(ctx.config?.url);
   const token = setting(ctx.config?.token);
   if (!url || !token) return ctx.needsConfig("Set the address and the token of the emulator pool.");
@@ -35,7 +38,9 @@ export default function activate(ctx, { dir = dirname(fileURLToPath(import.meta.
     );
 
   let checker;
+  let gateway;
   try {
+    gateway = createGateway({ url, token });
     checker = createGateway({ url, token, callMs: CHECK_MS });
   } catch (e) {
     return ctx.needsConfig(e.message);
@@ -49,6 +54,8 @@ export default function activate(ctx, { dir = dirname(fileURLToPath(import.meta.
 
   const running = new AbortController();
   ctx.onShutdown(() => running.abort());
+
+  registerTools(ctx, { pool: createPool({ ctx, gateway, clock, shutdown: running.signal }), connector });
 
   ctx.registerCheck(async () => {
     try {

@@ -210,6 +210,9 @@ export function createGateway({ url, token, callMs = CALL_MS, execMs = EXEC_MS }
   }
 
   return {
+    /** The address the connector uses too. */
+    url: base,
+
     /** Ask for an emulator. The same `runId` gives the same request again, so a lost answer is no loss. */
     async requestLease({ runId, android, ttlMs, label }, { signal } = {}) {
       const body = { platform: "android", os: android, ttlMs, runId, label };
@@ -230,13 +233,13 @@ export function createGateway({ url, token, callMs = CALL_MS, execMs = EXEC_MS }
       return pick(await call("GET", "/v1/leases"), "leases", (v) => Array.isArray(v) && v.every(isLease));
     },
 
-    async lease(id) {
-      return pick(await call("GET", leasePath(id)), "lease", isLease);
+    async lease(id, { signal } = {}) {
+      return pick(await call("GET", leasePath(id), { signal }), "lease", isLease);
     },
 
     /** @returns {Promise<string>} the new end of the lease, ISO time */
-    async renew(id, ttlMs) {
-      return pick(await call("POST", leasePath(id, "/renew"), { body: { ttlMs } }), "expiresAt", isText);
+    async renew(id, ttlMs, { signal } = {}) {
+      return pick(await call("POST", leasePath(id, "/renew"), { body: { ttlMs }, signal }), "expiresAt", isText);
     },
 
     async release(id) {
@@ -244,8 +247,8 @@ export function createGateway({ url, token, callMs = CALL_MS, execMs = EXEC_MS }
     },
 
     /** @returns {Promise<string>} a new key to this one emulator */
-    async handover(id) {
-      return pick(await call("POST", leasePath(id, "/handovers")), "secret", isText);
+    async handover(id, { signal } = {}) {
+      return pick(await call("POST", leasePath(id, "/handovers"), { signal }), "secret", isText);
     },
 
     /** Run a tool against the lease's emulator on the pool's side. */
