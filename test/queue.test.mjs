@@ -92,11 +92,11 @@ describe("a busy pool", () => {
   });
 
   test("only the job that will wake the agent names its task and run", async (t) => {
-    const { leaveWaiting, free, instance } = await busyPool(t);
+    const { leaveWaiting, free, instance, gateway } = await busyPool(t);
     await leaveWaiting({ taskId: "task_1", runId: "run_7" });
     free();
     await until(() => instance.jobs.length === 2);
-    assert.deepEqual(instance.jobs.map((j) => [j.label, j.taskId, j.runId]), [["emulators: queue 34", "task_1", "run_7"], ["emulators: lease 34", null, null]]);
+    assert.deepEqual(instance.jobs.map((j) => [j.label, j.taskId, j.runId]), [["emulators: queue 34", "task_1", "run_7"], [`emulators: lease 34 ${only(gateway.leases).id}`, null, null]]);
   });
 
   test("Bridex cannot note the grant down at first: it is tried again and the agent is woken once", async (t) => {
@@ -115,6 +115,22 @@ describe("a busy pool", () => {
     assert.equal(accessIn(await say("emulator_open")).lease, leaseOf("tester").id);
   });
 
+  test("an agent that opens while the grant cannot be noted down is not woken afterwards", async (t) => {
+    const { leaveWaiting, free, ctx, jobs, logs, instance, passing, say } = await busyPool(t);
+    await leaveWaiting();
+    const { track } = ctx.jobs;
+    ctx.jobs.track = () => {
+      throw new Error("SQLITE_BUSY");
+    };
+    free();
+    await until(() => logs.some(({ text }) => /could not hand over/.test(text)));
+    accessIn(await say("emulator_open"));
+    ctx.jobs.track = track;
+    await passing(() => jobs()[0][1] === "succeeded", "the end of the queue job");
+    assert.deepEqual(jobs()[1], ["emulators: lease 34", "running"]);
+    assert.equal(instance.wakeCalls.length, 0);
+  });
+
   test("closed while the grant could not be noted down: no job comes afterwards", async (t) => {
     const { leaveWaiting, free, ctx, jobs, logs, say, gateway, clock } = await busyPool(t);
     await leaveWaiting();
@@ -131,17 +147,18 @@ describe("a busy pool", () => {
     assert.deepEqual(jobs(), [["emulators: queue 34", "succeeded"]]);
   });
 
-  test("a queue job that cannot be ended does not repeat the wake", async (t) => {
-    const { leaveWaiting, free, ctx, logs, instance, clock } = await busyPool(t);
+  test("a queue job that cannot be ended does not repeat the wake, and is ended later, also after a close", async (t) => {
+    const { leaveWaiting, free, ctx, logs, instance, passing, say, jobs } = await busyPool(t);
     await leaveWaiting();
     const { settle } = ctx.jobs;
     ctx.jobs.settle = () => {
       throw new Error("SQLITE_BUSY");
     };
     free();
-    await until(() => logs.some(({ text }) => /could not end the queue job/.test(text)));
+    await until(() => logs.some(({ text }) => /could not end the job/.test(text)));
+    assert.match(await say("emulator_close"), /^Closed/);
     ctx.jobs.settle = settle;
-    await clock.advance(MINUTE);
+    await passing(() => jobs().every(([, status]) => status === "succeeded"), "the end of both jobs");
     assert.equal(instance.wakeCalls.length, 1);
     assert.equal(instance.jobs.length, 2);
   });
@@ -165,6 +182,23 @@ describe("a busy pool", () => {
     assert.equal(calls("POST", REQUESTS).length, 1);
   });
 
+  test("a wake that cannot be withdrawn at first does not stop the close, and is withdrawn later", async (t) => {
+    const { say, leaveWaiting, free, ctx, gateway, jobs, instance, logs, passing } = await busyPool(t);
+    await leaveWaiting();
+    free();
+    await until(() => instance.wakes.length === 1);
+    const { withdrawWake } = ctx;
+    ctx.withdrawWake = () => {
+      throw new Error("SQLITE_BUSY");
+    };
+    assert.match(await say("emulator_close"), /^Closed/);
+    assert.match(logs.at(-1).text, /could not withdraw the wake/);
+    assert.equal(gateway.leases.size, 0);
+    assert.ok(jobs().every(([, status]) => status === "succeeded"));
+    ctx.withdrawWake = withdrawWake;
+    await passing(() => instance.wakes.length === 0, "the withdrawal");
+  });
+
   test("a close after the grant withdraws the wake too", async (t) => {
     const { say, leaveWaiting, free, instance, gateway } = await busyPool(t);
     await leaveWaiting();
@@ -182,9 +216,59 @@ describe("a busy pool", () => {
     };
     await leaveWaiting();
     free();
-    await until(() => jobs()[0][1] === "succeeded");
-    assert.match(logs.at(-1).text, /could not wake team-a\/tester/);
+    await until(() => logs.some(({ text }) => /could not wake team-a\/tester/.test(text)));
     assert.equal(accessIn(await say("emulator_open")).lease, leaseOf("tester").id);
+    // the agent is here, so nothing is left to tell
+    await until(() => jobs()[0][1] === "succeeded");
+  });
+
+  test("a wake that fails at first is repeated, and its job stays until then", async (t) => {
+    const { leaveWaiting, free, ctx, jobs, logs, instance, passing } = await busyPool(t);
+    const { wakeAgent } = ctx;
+    ctx.wakeAgent = () => {
+      throw new Error("SQLITE_BUSY");
+    };
+    await leaveWaiting();
+    free();
+    await until(() => logs.some(({ text }) => /could not wake/.test(text)));
+    assert.deepEqual(jobs(), [["emulators: queue 34", "running"], ["emulators: lease 34", "running"]]);
+    ctx.wakeAgent = wakeAgent;
+    await passing(() => jobs()[0][1] === "succeeded", "the wake");
+    assert.equal(instance.wakeCalls.length, 1);
+    assert.match(instance.wakeCalls[0].prompt, /is ready/);
+  });
+
+  test("a wake that never gets through is given up", async (t) => {
+    const { leaveWaiting, gateway, ctx, jobs, logs, passing, clock } = await busyPool(t);
+    ctx.wakeAgent = () => {
+      throw new Error("no such agent");
+    };
+    await leaveWaiting();
+    const start = clock.now();
+    gateway.failRequest(only(gateway.requests).id, "PROVISION_FAILED");
+    await passing(() => jobs()[0][1] === "failed", "the end");
+    assert.ok(clock.now() - start >= 10 * MINUTE && clock.now() - start < 12 * MINUTE);
+    const { length } = logs;
+    await clock.advance(5 * MINUTE);
+    assert.equal(logs.length, length);
+  });
+
+  test("closed while a call waits for a grant that cannot be noted down: that call ends and asks for no other", { timeout: 20_000 }, async (t) => {
+    const { say, free, ctx, logs, gateway, calls, clock } = await busyPool(t);
+    const open = assert.rejects(say("emulator_open"), /emulator_close withdrew this request/);
+    await until(() => calls("GET", ONE_REQUEST).length === 1);
+    const { track } = ctx.jobs;
+    ctx.jobs.track = () => {
+      throw new Error("SQLITE_BUSY");
+    };
+    free();
+    await until(() => logs.some(({ text }) => /could not hand over/.test(text)));
+    ctx.jobs.track = track;
+    assert.match(await say("emulator_close"), /^Closed/);
+    await open; // at once: the clock stands still
+    await clock.advance(3 * MINUTE);
+    assert.equal(gateway.leases.size, 0);
+    assert.equal(calls("POST", REQUESTS).length, 1);
   });
 });
 
@@ -213,6 +297,55 @@ describe("a request that ends without an emulator", () => {
       assert.doesNotMatch(instance.wakeCalls[0].prompt, /secret text/);
       assert.equal(instance.wakeCalls[0].sessionKey, "agent:tester:chat:1");
       assert.match(await say("emulator_close"), /nothing to close/);
+    });
+
+  test("the job of a failure cannot be ended at first: the next open makes a new request", async (t) => {
+    const { say, gateway, leaveWaiting, ctx, jobs, logs, free, passing, instance } = await busyPool(t);
+    await leaveWaiting();
+    const { settle } = ctx.jobs;
+    ctx.jobs.settle = () => {
+      throw new Error("SQLITE_BUSY");
+    };
+    gateway.failRequest(only(gateway.requests).id, "PROVISION_FAILED");
+    await until(() => logs.some(({ text }) => /could not end the job/.test(text)));
+    ctx.jobs.settle = settle;
+    free();
+    accessIn(await say("emulator_open"));
+    await passing(() => jobs()[0][1] === "failed", "the end of the job");
+    assert.equal(instance.wakeCalls.length, 1);
+  });
+
+  test("the gateway refuses to say how it is: the agent is told, and the request does not keep its place", async (t) => {
+    const { gateway, leaveWaiting, jobs, instance, passing, clock, calls } = await busyPool(t);
+    await leaveWaiting();
+    const refusal = { status: 401, body: { error: { code: "UNAUTHENTICATED", message: "x" } } };
+    gateway.fault("DELETE", ONE_REQUEST, refusal);
+    const before = calls("GET", ONE_REQUEST).length;
+    gateway.fault("GET", ONE_REQUEST, refusal);
+    await passing(() => calls("GET", ONE_REQUEST).length > before && jobs()[0][1] === "failed", "the refusal");
+    await passing(() => jobs()[1]?.[1] === "succeeded", "the cancel");
+    assert.deepEqual(jobs(), [["emulators: queue 34", "failed"], ["emulators: closing", "succeeded"]]);
+    assert.equal(only(gateway.requests).state, "cancelled");
+    await clock.advance(MINUTE);
+    assert.equal(instance.wakeCalls.length, 1);
+    assert.match(instance.wakeCalls[0].prompt, /does not accept the token/);
+  });
+
+  for (const closed of [false, true])
+    test(`granted without our knowing, and the limit refuses it when it is sent again${closed ? " after a close" : ""}: the emulator goes back`, async (t) => {
+      const { say, gateway, running, passing, clock, calls } = await setup(t, { maxPerRequester: 1 }).then((env) => ({
+        ...env,
+        passing: (check, what) => until(async () => (await env.clock.advance(1000), check()), { what, ms: 30_000 }),
+      }));
+      gateway.fault("POST", REQUESTS, "lose");
+      const open = assert.rejects(say("emulator_open"), closed ? /withdrew this request/ : /reached its limit/);
+      await until(() => gateway.leases.size === 1 && calls("POST", REQUESTS).length === 1);
+      gateway.restart();
+      const start = clock.now();
+      if (closed) await running(say("emulator_close"));
+      await running(open);
+      await passing(() => gateway.leases.size === 0, "the release");
+      assert.ok(clock.now() - start <= 2 * MINUTE); // by itself it would end after 10
     });
 
   test("an outage, a 503, a 429 and the pages of a proxy keep it", async (t) => {
@@ -418,12 +551,63 @@ describe("closing", () => {
     assert.equal(instance.wakeCalls.length, 0);
   });
 
-  test("a cancel the gateway refuses: the agent is not told that the request is gone", async (t) => {
-    const { say, leaveWaiting, gateway, instance } = await busyPool(t);
+  test("a cancel the gateway refuses: the agent is not told that the request is gone, and it is tried again", async (t) => {
+    const { say, leaveWaiting, gateway, instance, jobs, passing } = await busyPool(t);
     await leaveWaiting();
     gateway.fault("DELETE", ONE_REQUEST, { status: 401, body: { error: { code: "UNAUTHENTICATED", message: "x" } } });
     assert.match(await say("emulator_close"), /goes straight back/);
     assert.equal(only(gateway.requests).state, "queued");
+    assert.deepEqual(jobs(), [["emulators: queue 34", "succeeded"], ["emulators: closing", "running"]]);
+    await passing(() => jobs()[1][1] === "succeeded", "the cancel");
+    assert.equal(only(gateway.requests).state, "cancelled");
+    assert.equal(instance.wakeCalls.length, 0);
+  });
+
+  test("a cancel that is refused for 2 hours is given up", async (t) => {
+    const { say, leaveWaiting, gateway, jobs, logs, clock } = await busyPool(t);
+    await leaveWaiting();
+    gateway.fault("DELETE", ONE_REQUEST, { status: 403, body: { error: { code: "FORBIDDEN", message: "x" } } }, Infinity);
+    await say("emulator_close");
+    const start = clock.now();
+    await until(async () => (await clock.advance(15_000), jobs()[1][1] === "succeeded"), { what: "the end", ms: 30_000 });
+    assert.ok(clock.now() - start >= 120 * MINUTE);
+    assert.match(logs.at(-1).text, /gave up closing/);
+  });
+
+  test("a cancel that stays refused does not hold up the next agent once the request is over", async (t) => {
+    const { say, leaveWaiting, gateway, free, instance, calls, clock, passing, leaseOf } = await busyPool(t);
+    await leaveWaiting();
+    gateway.fault("DELETE", ONE_REQUEST, { status: 403, body: { error: { code: "FORBIDDEN", message: "x" } } }, Infinity);
+    await say("emulator_close");
+    assert.match(await leaveWaiting(other), /End your run, you will be woken/);
+    assert.equal(gateway.requests.size, 1);
+    // while the first request is there the next one is only tried now and then
+    const sent = calls("POST", REQUESTS).length;
+    const start = clock.now();
+    await passing(() => clock.now() - start >= 5 * MINUTE, "five minutes");
+    assert.ok(calls("POST", REQUESTS).length - sent <= 12);
+    gateway.cancelRequest(only(gateway.requests).id);
+    free();
+    const over = clock.now();
+    await passing(() => instance.wakeCalls.length === 1, "the wake of the next agent");
+    assert.ok(clock.now() - over <= MINUTE);
+    assert.equal(accessIn(await say("emulator_open", {}, other)).lease, leaseOf("second").id);
+  });
+
+  test("a closing job that cannot be noted down at first: the emulator goes back all the same", async (t) => {
+    const { say, leaveWaiting, free, gateway, ctx, jobs, instance, passing } = await busyPool(t);
+    gateway.holdBoots = true;
+    free();
+    await leaveWaiting();
+    const { track } = ctx.jobs;
+    ctx.jobs.track = () => {
+      throw new Error("SQLITE_BUSY");
+    };
+    assert.match(await say("emulator_close"), /goes straight back/);
+    ctx.jobs.track = track;
+    gateway.finishBoots();
+    await passing(() => jobs().every(([, status]) => status === "succeeded"), "the release");
+    assert.equal(gateway.leases.size, 0);
     assert.equal(instance.wakeCalls.length, 0);
   });
 

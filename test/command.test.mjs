@@ -142,7 +142,9 @@ describe("the connect command", () => {
     const bin = join(root, "bin");
     mkdirSync(bin);
     writeFileSync(join(bin, "curl"), `#!/bin/sh\nenv > "${root}/seen"\necho "$@" >> "${root}/seen"\nexec /usr/bin/curl "$@"\n`, { mode: 0o755 });
-    started(await run(undefined, { env: { PATH: `${bin}:${process.env.PATH}` } }));
+    // a variable that comes from the environment stays exported whatever is put into it
+    const names = Object.fromEntries("kusmtdf".split("").map((name) => [`_${name}`, "x"]));
+    started(await run(undefined, { env: { ...names, PATH: `${bin}:${process.env.PATH}` } }));
     const seen = readFileSync(join(root, "seen"), "utf8");
     assert.match(seen, /--max-time/);
     assert.ok(!seen.includes("EMULATOR_ACCESS") && !seen.includes(Buffer.from(JSON.stringify(ACCESS)).toString("base64url")), seen);

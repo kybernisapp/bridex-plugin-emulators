@@ -18,6 +18,7 @@ const MESSAGES = new Map([
   ["ABORTED", "The call to the emulator pool was stopped."],
   ["BAD_ANSWER", "The emulator pool gave an answer this plugin does not understand."],
   ["LEASE_NOT_LISTED", "The emulator pool does not list your emulator now."],
+  ["REQUEST_OPEN", "The emulator pool still works on an earlier request of yours."],
   ["EXEC_INCOMPLETE", "The emulator pool ended the command's output without saying how the command ended."],
   // -------------------------------------------------------------------------
   ["ADMISSION_DENIED", "The rules of the emulator pool do not allow this request."],
@@ -218,6 +219,26 @@ export function createGateway({ url, token, callMs = CALL_MS, execMs = EXEC_MS }
     async requestLease({ runId, android, ttlMs, label }, { signal } = {}) {
       const body = { platform: "android", os: android, ttlMs, runId, label };
       return requestOf(await call("POST", "/v1/lease-requests", { body, headers: { "Idempotency-Key": runId }, signal }));
+    },
+
+    /**
+     * Is a request stored under this `runId`? Asked without making one that could
+     * be granted: another wish under the id of a stored one is a conflict, and
+     * this one is refused, because no emulator has such a version. The refusal is
+     * stored too, so the id is good for no other request for 10 minutes.
+     */
+    async hasRequest(runId, { signal } = {}) {
+      const body = { platform: "android", os: "0", noWait: true, runId };
+      try {
+        await call("POST", "/v1/lease-requests", { body, headers: { "Idempotency-Key": runId }, signal });
+      } catch (e) {
+        if (e.code === "IDEMPOTENCY_CONFLICT") return true;
+        const unread = e.status === 0 || e.status === 429 || ["BAD_ANSWER", "UNAUTHENTICATED", "FORBIDDEN"].includes(e.code);
+        // the gateway looks for the id before it refuses for a reason of its own
+        const refused = e.status < 500 || ["NO_CAPACITY", "ADMISSION_FAILED"].includes(e.code);
+        if (unread || !refused) throw e;
+      }
+      return false;
     },
 
     /** The request after its next change, or as it is after `waitS` seconds (the gateway allows 60). */

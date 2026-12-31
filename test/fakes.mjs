@@ -396,7 +396,8 @@ class Refusal extends Error {
 
 const FINISHED = ["granted", "failed", "cancelled"];
 const REPLAY_MS = 10 * 60_000;
-const REQUEST_FIELDS = ["platform", "os", "ttlMs", "runId", "label"];
+// noWait has no effect here: the plugin sends it only with a version no pool has
+const REQUEST_FIELDS = ["platform", "os", "ttlMs", "runId", "label", "noWait"];
 
 /**
  * A Simlock 0.13.0 gateway as far as the plugin sees it. It listens on this
@@ -563,12 +564,17 @@ export async function createFakeGateway({ guard, clock = createClock(), devices 
       const [held] = leases.keys();
       throw new Refusal(409, "REQUESTER_ALREADY_LEASED", `Requester already holds lease ${held ?? "-"}`);
     }
-    if (body.os !== undefined && !versions.includes(body.os)) throw new Refusal(422, "RUNTIME_MISSING", `Runtime missing: ${body.os}`);
 
     const { os = versions[0], ttlMs = 600_000, runId, label } = body;
     const r = { id: `req_${++count}`, state: "queued", createdAt: clock.now(), os, ttlMs, runId, label };
-    requests.set(r.id, r);
     if (key) replays.set(key, { r, wanted });
+    // refused only after it was stored, so its id is taken
+    if (!versions.includes(os)) {
+      const message = `Runtime missing: ${os}`;
+      Object.assign(r, { state: "failed", error: { code: "RUNTIME_MISSING", message }, finishedAt: clock.now() });
+      throw new Refusal(422, "RUNTIME_MISSING", message);
+    }
+    requests.set(r.id, r);
     changed();
     return [201, requestView(r)];
   }

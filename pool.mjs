@@ -31,14 +31,20 @@ const WAIT_MS = 120_000;
 const LOOK_MS = MINUTE;
 /** For so long after its own start the gateway may not know a lease that is alive: its computer has not reported yet. */
 const REBUILD_MS = MINUTE;
+/** For so long an emulator that was found waits until an earlier request of its own is over. */
+const REPLAY_MS = MINUTE;
 /** A request this old is given up after a restart. */
 const STALE_MS = 120 * MINUTE;
 /** After so many failed attempts to send a request the agent is told. */
 const TELL_AFTER = 3;
-const LONGEST_PAUSE_MS = 30_000;
+/** The pause after so many failed attempts in a row. */
+const pauseAfter = (misses) => Math.min(30_000, 500 * 2 ** misses);
 
-/** Every job of ours starts with it: `queue <android>`, `lease <android>` or `closing`. */
+/** Every job of ours starts with it: `queue <android>`, `lease <android> <lease>` or `closing`. */
 const LABEL = "emulators: ";
+
+/** For a call that still waits when the agent closes. */
+const WITHDRAWN = "emulator_close withdrew this request.";
 
 const systemClock = {
   now: () => Date.now(),
@@ -50,6 +56,8 @@ const systemClock = {
 const isPassing = (e) => e instanceof GatewayError && (e.status === 0 || e.status === 429 || e.status >= 500 || e.code === "BAD_ANSWER");
 /** The gateway does not know the lease or request any more. A page of some proxy is no such answer. */
 const isGone = (e) => e instanceof GatewayError && e.status === 404 && e.code !== "BAD_ANSWER";
+/** The gateway did not look at what was asked, so this says nothing about a request it may have. */
+const isTokenRefused = (e) => e instanceof GatewayError && ["UNAUTHENTICATED", "FORBIDDEN"].includes(e.code);
 
 /** The promise, or ABORTED as soon as the signal says so. */
 function orAborted(promise, signal) {
@@ -104,6 +112,10 @@ export function createPool({ ctx, gateway, clock = systemClock, shutdown }) {
   let moved = Promise.withResolvers();
   /** agent → its hold that ended by itself: a late wake may bring the agent back for another like it */
   const past = new Map();
+  /** agent → ends the attempts to wake it, while Bridex does not take the wake */
+  const untold = new Map();
+  /** job → how it ended, while Bridex could not note that down */
+  const unsettled = new Map();
   const locked = createLock();
   const keyOf = ({ workspace, agent }) => JSON.stringify([workspace, agent]);
 
@@ -138,6 +150,15 @@ export function createPool({ ctx, gateway, clock = systemClock, shutdown }) {
     });
   }
 
+  /** Try again, ever more seldom, until it works or the time is over. A shutdown gives it one last chance. */
+  async function keepTrying(attempt, { forMs = Infinity, signal = shutdown } = {}) {
+    const end = clock.now() + forMs;
+    for (let misses = 1; clock.now() < end && !signal.aborted; misses++) {
+      await pause(pauseAfter(misses), signal);
+      if (await attempt()) return;
+    }
+  }
+
   /** Ends a wait for this hold; one that is closing goes on until the gateway has let go of it. */
   const waitSignal = (hold) => (hold.closing ? shutdown : AbortSignal.any([hold.nudge.signal, shutdown]));
 
@@ -165,7 +186,8 @@ export function createPool({ ctx, gateway, clock = systemClock, shutdown }) {
   const heldBack = () => [...line].filter((h) => h.heldBack);
 
   async function myTurn(hold, signal) {
-    while (rivalOf(hold) || heldBack()[0] !== hold) await orAborted(moved.promise, signal);
+    const blocked = () => [...line].some((h) => h !== hold && !h.heldBack && !h.doubtful);
+    while (blocked() || heldBack()[0] !== hold) await orAborted(moved.promise, signal);
   }
 
   /**
@@ -203,6 +225,7 @@ export function createPool({ ctx, gateway, clock = systemClock, shutdown }) {
       android,
       // the same after a restart: another wish under the same id is refused
       wish: { runId: owner.externalId, android, ttlMs: IDLE_MS, label: labelOf(owner) },
+      /** null when there is none to end */
       job,
       request: null,
       lease: null,
@@ -223,18 +246,32 @@ export function createPool({ ctx, gateway, clock = systemClock, shutdown }) {
       closing: false,
       /** the gateway no longer lets the request be cancelled */
       preparing: false,
-      /** `job` is the closing job */
+      /** closing, and the last attempt failed: the request may be over, so the next in the line may try */
+      doubtful: false,
+      /** `job` is the closing job, or none is needed any more */
       closingJob: false,
+      /** the closing job is still to be noted down */
+      noting: false,
+      /** Bridex has not taken the wake yet that the queue job promises */
+      telling: false,
       /** from before a restart: there may be a lease already */
       lost: false,
+      /** from before a restart: the lease the agent was given; null when its job does not say */
+      given: null,
       /** from before a restart: the gateway has not said yet whether it has the request */
       unasked: false,
+      /** the gateway may have the request, or have granted it, without our knowing: an answer was lost, or a restart came */
+      unsure: false,
       /** the grant is still to come; false for one that had its lease before a restart */
       granting: true,
-      /** ms; when `job` was tracked, for one from before a restart */
+      /** true once emulator_close gave the lease back: a call that waited for it asks for no other */
+      closedByAgent: false,
+      /** ms; when `job` was tracked, for one from before a restart; when it was closed, for one that is closing */
       since: null,
       /** ms; since when the gateway does not list the lease from before a restart */
       missingSince: null,
+      /** ms; since when the lease from before a restart is found */
+      foundSince: null,
       /** resolves on the grant, rejects with the reason when there will be none */
       granted: createNews(),
       /** what emulator_close may say */
@@ -259,7 +296,8 @@ export function createPool({ ctx, gateway, clock = systemClock, shutdown }) {
 
   /** The agent is here: a wake for its ended emulator has nothing to tell any more. */
   function dropPast(key) {
-    if (past.has(key)) ctx.withdrawWake(wakeKey(past.get(key)));
+    untold.get(key)?.abort();
+    if (past.has(key)) dropWake(past.get(key));
     past.delete(key);
   }
 
@@ -271,6 +309,29 @@ export function createPool({ ctx, gateway, clock = systemClock, shutdown }) {
    * wakes; so the jobs after it name no task and no run.
    */
   const trackQuiet = (hold, what) => track({ ...hold.owner, taskId: null, runId: null }, hold.android, what);
+
+  /**
+   * End a job; never throws. A job that stays running by mistake is taken over at
+   * the next start and gets an emulator nobody wants, so it is tried until it works.
+   */
+  function settle(id, outcome) {
+    if (id === null) return;
+    const retrying = unsettled.size > 0;
+    unsettled.set(id, outcome);
+    settleAll();
+    // at a shutdown too: the last chance
+    if (!retrying && unsettled.size) keepTrying(() => (settleAll(), !unsettled.size));
+  }
+
+  function settleAll() {
+    for (const [id, outcome] of unsettled)
+      try {
+        ctx.jobs.settle(id, outcome);
+        unsettled.delete(id);
+      } catch (e) {
+        ctx.log.error(`emulators: could not end the job ${id}: ${e.message}`);
+      }
+  }
 
   function run(hold) {
     follow(hold)
@@ -286,21 +347,25 @@ export function createPool({ ctx, gateway, clock = systemClock, shutdown }) {
     const idsOf = (kind) => new Set(jobs.filter((j) => j.label.startsWith(LABEL + kind)).map((j) => j.externalId));
     const queued = idsOf("queue");
     const closing = idsOf("closing");
+    // the version before did not name the lease
+    const givenIn = ({ label, model }) => label.split(`${LABEL}lease ${model} `)[1];
+    const given = new Map(jobs.filter(givenIn).map((j) => [j.externalId, givenIn(j)]));
     const adopted = [];
     for (const { id, workspace, agent, taskId, sessionKey, runId, externalId, model, label, createdAt } of jobs) {
       const kind = label.slice(LABEL.length).split(" ")[0];
       // A crash came between two jobs of one id. The closing job goes first; of
       // the others the queue job, because its agent may not have been woken.
       if ((kind === "queue" && closing.has(externalId)) || (kind === "lease" && queued.has(externalId))) {
-        ctx.jobs.settle(id, { status: "succeeded", result: "taken over by the other job of this emulator after a restart" });
+        settle(id, { status: "succeeded", result: "taken over by the other job of this emulator after a restart" });
         continue;
       }
       const hold = createHold({ workspace, agent, taskId, sessionKey, runId, externalId }, model, id);
       hold.lost = true;
+      hold.given = given.get(externalId) ?? null;
       hold.since = Date.parse(createdAt);
       if (kind === "lease") Object.assign(hold, { granting: false, inUse: true });
       else {
-        hold.unasked = true;
+        Object.assign(hold, { unasked: true, unsure: true });
         line.add(hold);
       }
       if (kind === "closing") {
@@ -322,7 +387,7 @@ export function createPool({ ctx, gateway, clock = systemClock, shutdown }) {
           await release(hold.lease);
           return withdrawn(hold);
         }
-        if (hold.lease) return isCurrent(hold) ? grant(hold) : undefined; // the agent may have closed it meanwhile
+        if (hold.lease) return await handOver(hold);
         if (hold.unasked) await myTurnToAsk(hold, waitSignal(hold));
         if (hold.heldBack) {
           if (hold.closing) return withdrawn(hold); // the gateway knows nothing of it
@@ -333,6 +398,7 @@ export function createPool({ ctx, gateway, clock = systemClock, shutdown }) {
         const request = await nextStep(hold);
         if (shutdown.aborted) return; // the next run of the plugin asks again
         misses = 0;
+        hold.doubtful = false;
         asked(hold);
         hold.request = request.id;
         hold.position = request.queuePosition ?? null;
@@ -345,37 +411,51 @@ export function createPool({ ctx, gateway, clock = systemClock, shutdown }) {
       } catch (e) {
         if (shutdown.aborted) return;
         if (e.code === "ABORTED") continue; // emulator_close ended the wait
-        if (hold.lease && !hold.closing) {
-          // granted, but Bridex could not note it down
-          ctx.log.error(`emulators: could not hand over ${hold.owner.externalId}: ${e.message}`);
-          await pause(Math.min(LONGEST_PAUSE_MS, 500 * 2 ** ++misses), waitSignal(hold));
-          continue;
-        }
         // The rival may be over by now, but it was there when the gateway said no.
         // Without one it is the limit of the instance.
         if (e.code === "REQUESTER_ALREADY_LEASED" && !hold.closing && (rival || rivalOf(hold))) {
           hold.heldBack = true;
           hold.unasked = false;
+          // one attempt for each failure of theirs
+          for (const h of line) h.doubtful = false;
           lineMoved();
           continue;
         }
         // a lease from before the restart is not given up because we cannot ask for it
         if (!isPassing(e) && (hold.granting || hold.closing)) {
-          // refused, so the request may still be there; its lease ends by itself
-          if ((hold.request || hold.lost) && !isGone(e)) hold.closed.resolve("later");
-          return await fail(hold, e);
+          const there = hold.request || hold.lease || hold.lost || (hold.unsure && isTokenRefused(e));
+          if (!there || isGone(e)) {
+            // restarted, it has forgotten the request, but may have granted it before
+            if (hold.request) sweep(hold);
+            return await fail(hold, e);
+          }
+          // Refused, so it may still be there and keep the only place in the queue:
+          // giving it back is tried again, as after an outage.
+          if (!hold.closing) {
+            await fail(hold, e);
+            if (shutdown.aborted) return;
+            // the queue job tells the agent, a closing job follows
+            Object.assign(hold, { closing: true, closingJob: false, since: clock.now(), job: null });
+          }
+          if (clock.now() - hold.since > STALE_MS) {
+            ctx.log.warn(`emulators: gave up closing ${hold.owner.externalId}: ${e.message}`);
+            return withdrawn(hold);
+          }
         }
         misses++;
-        if (hold.closing) closeLater(hold);
-        // a lease that is not listed is settled within a minute: worth the wait
-        if (misses >= TELL_AFTER && !hold.request && e.code !== "LEASE_NOT_LISTED") {
+        if (hold.closing) {
+          hold.doubtful = true;
+          closeLater(hold);
+        }
+        // a lease that is not listed, or an emulator still being prepared, is settled soon: worth the wait
+        if (misses >= TELL_AFTER && !hold.request && !["LEASE_NOT_LISTED", "REQUEST_OPEN"].includes(e.code)) {
           const told = hold.granted;
           hold.granted = createNews();
           if (!hold.granting) told.reject(new Error(`${e.message} The plugin was restarted and must find your emulator again. Call emulator_open again in a few minutes.`));
           else told.reject(new Error(`${e.message} Your request is kept and sent again. End your run: you will be woken when there is an emulator, or when there will be none. To give the request up, call emulator_close.`));
         }
         // emulator_close need not wait for the next attempt
-        await pause(Math.min(LONGEST_PAUSE_MS, 500 * 2 ** misses), waitSignal(hold));
+        await pause(pauseAfter(misses), waitSignal(hold));
       }
     }
   }
@@ -385,7 +465,12 @@ export function createPool({ ctx, gateway, clock = systemClock, shutdown }) {
    * @returns {Promise<boolean>} is that all; else there is a lease to hand over or give back, or the request is to be sent again
    */
   async function recover(hold) {
-    let lease = (await gateway.leases({ signal: shutdown })).find((l) => l.runId === hold.owner.externalId);
+    const own = (await gateway.leases({ signal: shutdown })).filter((l) => l.runId === hold.owner.externalId);
+    let listed;
+    if (hold.closing || (own.length < 2 && !hold.given)) listed = own[0];
+    else if (hold.given) listed = own.find(({ id }) => id === hold.given);
+    else listed = await newestOf(own);
+    let lease = listed;
     // granted while nobody listened: the agent gets the whole time the wake promises
     if (lease && hold.granting && !hold.closing)
       await gateway.renew(lease.id, IDLE_MS, { signal: shutdown }).catch((e) => {
@@ -393,19 +478,33 @@ export function createPool({ ctx, gateway, clock = systemClock, shutdown }) {
         lease = undefined;
       });
     if (shutdown.aborted) return true;
-    if (!lease && !hold.granting) {
+    // A request may have been granted too while nobody listened. A gateway that has
+    // just started has forgotten the request, and sent again it would get a second emulator.
+    if (!listed) {
       hold.missingSince ??= clock.now();
       if (clock.now() - hold.missingSince < REBUILD_MS) throw new GatewayError(0, "LEASE_NOT_LISTED");
     }
+    // before the job that says so is ended
+    if (lease && hold.unsure) {
+      hold.foundSince ??= clock.now();
+      await dropReplay(hold, lease.id).catch((e) => {
+        // every attempt renews the lease, and the agent does not know yet that it has one
+        if (!isPassing(e) || clock.now() - hold.foundSince < REPLAY_MS) throw e;
+        if (!shutdown.aborted) dropReplayLater(hold, lease.id);
+      });
+    }
+    if (shutdown.aborted) return true;
     hold.lost = false;
     if (lease) {
       hold.lease = lease.id;
       leaveLine(hold);
+      if (own.length > 1) sweep(hold);
       if (hold.closing || hold.granting) return false;
       hold.granted.resolve();
       return true;
     }
     if (!hold.granting) {
+      if (own.length) sweep(hold); // none of these was the agent's
       lapsed(hold, "the lease ended");
       return true;
     }
@@ -414,6 +513,54 @@ export function createPool({ ctx, gateway, clock = systemClock, shutdown }) {
     await fail(hold, new Error("It is more than 2 hours old and was given up when the plugin was restarted."));
     return true;
   }
+
+  /**
+   * Of several leases of one hold the agent has the last one: the others were
+   * granted without our knowing before the request was sent again (see `sweep`).
+   * Throws while that is not certain, because the others are given back.
+   */
+  async function newestOf(leases) {
+    const read = async ({ id }) => {
+      try {
+        const { createdAt } = await gateway.lease(id, { signal: shutdown }).catch((e) => {
+          if (!isGone(e)) throw e;
+          return confirmGone(id, IDLE_MS, shutdown);
+        });
+        const at = Date.parse(createdAt);
+        if (Number.isNaN(at)) throw new GatewayError(200, "BAD_ANSWER");
+        return { id, at };
+      } catch (e) {
+        if (!isGone(e)) throw e;
+      }
+    };
+    const there = (await Promise.all(leases.map(read))).filter(Boolean);
+    return there.toSorted((a, b) => b.at - a.at)[0];
+  }
+
+  /**
+   * The lease was found, but the request may have been sent again after it was
+   * granted, to a gateway that had forgotten it. Nobody waits for that second
+   * request: it would keep the only place of this instance in the queue, and get
+   * an emulator as soon as there is one. Throws until it is over.
+   */
+  async function dropReplay(hold, leaseId) {
+    if (!(await gateway.hasRequest(hold.owner.externalId, { signal: shutdown }))) return;
+    const { id, state, lease } = await gateway.requestLease(hold.wish, { signal: shutdown });
+    if (state === "failed" || state === "cancelled") return;
+    if (state === "granted") {
+      if (lease.id !== leaseId) await release(lease.id);
+      return;
+    }
+    await gateway.cancelRequest(id).catch((e) => {
+      // its emulator is being prepared, or was given out just now: looked at again
+      if (isGone(e) || e.code === "REQUEST_NOT_CANCELLABLE") throw new GatewayError(0, "REQUEST_OPEN");
+      throw e;
+    });
+  }
+
+  /** The agent has its emulator already. What is granted unnoticed ends by itself. */
+  const dropReplayLater = (hold, leaseId) =>
+    keepTrying(() => dropReplay(hold, leaseId).then(() => true, () => false), { forMs: STALE_MS });
 
   /**
    * End a request whose id is not known any more; the same request sent again
@@ -432,7 +579,20 @@ export function createPool({ ctx, gateway, clock = systemClock, shutdown }) {
 
   async function nextStep(hold) {
     // the same id gives the same request, so a lost answer is asked for again
-    if (!hold.request) return gateway.requestLease(hold.wish, { signal: shutdown });
+    if (!hold.request) {
+      const answered = () => {
+        if (hold.unsure) sweep(hold);
+        hold.unsure = false;
+      };
+      const request = await gateway.requestLease(hold.wish, { signal: shutdown }).catch((e) => {
+        if (isPassing(e)) hold.unsure = true;
+        // it has no such request, but may have granted one before it was restarted
+        else if (!isTokenRefused(e)) answered();
+        throw e;
+      });
+      answered();
+      return request;
+    }
     if (!hold.closing) return gateway.waitRequest(hold.request, { signal: waitSignal(hold) });
     if (hold.preparing) return gateway.waitRequest(hold.request, { signal: shutdown });
     try {
@@ -445,30 +605,108 @@ export function createPool({ ctx, gateway, clock = systemClock, shutdown }) {
     }
   }
 
+  /**
+   * A gateway that granted a request and was then restarted has forgotten it, and
+   * the same request sent again is a new one, or refused. The first emulator is not
+   * listed at once, so it is looked for when the gateway must know it again. Nobody
+   * has a key to it: it goes back, before it ends by itself.
+   */
+  async function sweep(hold) {
+    const attempt = async () => {
+      try {
+        const listed = await gateway.leases({ signal: shutdown });
+        const strays = listed.filter((l) => l.runId === hold.owner.externalId && l.id !== hold.lease);
+        if (!strays.length) return true;
+        // the request is on its way again: one of them may be its own
+        if (line.has(hold) && !hold.heldBack && !hold.request) return false;
+        // asked after the list: a lease in it that is the request's own is known by now
+        const now = hold.request && (await gateway.waitRequest(hold.request, { waitS: 0, signal: shutdown }).catch((e) => {
+          if (!isGone(e)) throw e;
+        }));
+        for (const { id } of strays) if (id !== now?.lease?.id && id !== hold.lease) await release(id);
+        return true;
+      } catch {
+        return false;
+      }
+    };
+    await pause(REBUILD_MS, shutdown);
+    if (!shutdown.aborted && !(await attempt())) await keepTrying(attempt, { forMs: IDLE_MS });
+  }
+
   const wakeKey = ({ owner }) => ({ workspace: owner.workspace, agent: owner.agent, key: `emulators:${owner.externalId}` });
 
-  /** Tell the outcome to an agent that ended its run; a call that waits tells it by itself. */
+  /** Whatever a wake for this hold would tell, the agent knows it. */
+  function dropWake(hold) {
+    untold.get(hold.key)?.abort();
+    const attempt = () => {
+      try {
+        ctx.withdrawWake(wakeKey(hold));
+        return true;
+      } catch (e) {
+        ctx.log.error(`emulators: could not withdraw the wake of ${labelOf(hold.owner)}: ${e.message}`);
+        return false;
+      }
+    };
+    if (!attempt()) keepTrying(attempt, { forMs: IDLE_MS });
+  }
+
   function wake(hold, prompt) {
-    if (hold.waiting) return;
     try {
       ctx.wakeAgent({ ...wakeKey(hold), prompt, ...(hold.sessionKey === null ? {} : { sessionKey: hold.sessionKey }) });
+      return true;
     } catch (e) {
       ctx.log.error(`emulators: could not wake ${labelOf(hold.owner)}: ${e.message}`);
+      return false;
     }
+  }
+
+  /**
+   * Tell the outcome to an agent that ended its run, then end the job that
+   * promised it; a call that waits tells it by itself, and an agent with a key
+   * knows it: it may have come while the grant could not be noted down.
+   */
+  function tell(hold, prompt, job, outcome) {
+    if (hold.waiting || hold.inUse || wake(hold, prompt)) settle(job, outcome);
+    else tellLater(hold, prompt, job, outcome);
+  }
+
+  /** Until the wake gets through the job stays, so a restart does not lose it either. */
+  async function tellLater(hold, prompt, job, outcome) {
+    const here = new AbortController();
+    untold.set(hold.key, here);
+    hold.telling = true;
+    const signal = AbortSignal.any([here.signal, shutdown]);
+    await keepTrying(() => signal.aborted || wake(hold, prompt), { forMs: IDLE_MS, signal });
+    if (untold.get(hold.key) === here) untold.delete(hold.key);
+    if (shutdown.aborted && !here.signal.aborted) return;
+    hold.telling = false;
+    settle(job, outcome);
+  }
+
+  /** Granted; Bridex may not be able to note it down at once. */
+  async function handOver(hold) {
+    const attempt = () => {
+      if (!isCurrent(hold)) return true; // the agent has closed it meanwhile
+      // the queue job stays, and the next run of the plugin wakes the agent; one that has a key must not be woken
+      if (shutdown.aborted && !hold.inUse) return true;
+      try {
+        grant(hold);
+        return true;
+      } catch (e) {
+        ctx.log.error(`emulators: could not hand over ${hold.owner.externalId}: ${e.message}`);
+        return false;
+      }
+    };
+    if (!attempt()) await keepTrying(attempt, { signal: waitSignal(hold) });
   }
 
   // The new job first, then the wake, then the end of the old job: a crash in
   // between may repeat a wake, but loses neither the wake nor the emulator.
   function grant(hold) {
     const queued = hold.job;
-    hold.job = trackQuiet(hold, `lease ${hold.android}`);
-    wake(hold, `Your Android ${hold.android} emulator is ready. Call emulator_open now to get its command and go on with your check. If you do not, the emulator goes back to the pool in 10 minutes. If you no longer need it, call emulator_close.`);
-    try {
-      ctx.jobs.settle(queued, { status: "succeeded", result: "an emulator was given out" });
-    } catch (e) {
-      // as after a crash here: the next start of the plugin ends one of the two jobs
-      ctx.log.error(`emulators: could not end the queue job of ${hold.owner.externalId}: ${e.message}`);
-    }
+    hold.job = trackQuiet(hold, `lease ${hold.android} ${hold.lease}`);
+    const prompt = `Your Android ${hold.android} emulator is ready. Call emulator_open now to get its command and go on with your check. If you do not, the emulator goes back to the pool in 10 minutes. If you no longer need it, call emulator_close.`;
+    tell(hold, prompt, queued, { status: "succeeded", result: "an emulator was given out" });
     hold.granted.resolve();
   }
 
@@ -479,25 +717,43 @@ export function createPool({ ctx, gateway, clock = systemClock, shutdown }) {
     if (shutdown.aborted) return; // the next run of the plugin hears it again
     // the agent may have closed while the versions were read
     if (hold.closing) return withdrawn(hold);
-    wake(hold, `Your request for an Android ${hold.android} emulator ended without one. ${reason} You are no longer in the queue. If you still need an emulator, call emulator_open again.`);
-    ctx.jobs.settle(hold.job, { status: "failed", error: reason });
+    const prompt = `Your request for an Android ${hold.android} emulator ended without one. ${reason} You are no longer in the queue. If you still need an emulator, call emulator_open again.`;
+    tell(hold, prompt, hold.job, { status: "failed", error: reason });
     forget(hold);
     hold.granted.reject(new Error(reason));
   }
 
   /** The gateway cannot end it yet. A job of its own says that whatever is still granted goes back. */
   function closeLater(hold) {
-    if (!hold.closingJob) {
-      const queued = hold.job;
-      hold.job = trackQuiet(hold, "closing");
-      hold.closingJob = true;
-      ctx.jobs.settle(queued, { status: "succeeded", result: "closed by the agent" });
+    if (!hold.noting && !noteClosing(hold)) {
+      hold.noting = true;
+      // until then a restart would take the request for one the agent still wants
+      keepTrying(() => noteClosing(hold));
     }
+    lineMoved(); // the others need not wait until it was asked about
     hold.closed.resolve("later");
   }
 
+  /** @returns {boolean} is there a closing job, or no need for one */
+  function noteClosing(hold) {
+    if (hold.closingJob) return true;
+    // after a restart the closing job would hide the queue job, and the wake would be lost
+    if (hold.telling) return false;
+    try {
+      const queued = hold.job;
+      hold.job = trackQuiet(hold, "closing");
+      hold.closingJob = true;
+      settle(queued, { status: "succeeded", result: "closed by the agent" });
+      return true;
+    } catch (e) {
+      ctx.log.error(`emulators: could not note down the end of ${hold.owner.externalId}: ${e.message}`);
+      return false;
+    }
+  }
+
   function withdrawn(hold) {
-    ctx.jobs.settle(hold.job, { status: "succeeded", result: "closed by the agent" });
+    hold.closingJob = true;
+    settle(hold.job, { status: "succeeded", result: "closed by the agent" });
     hold.closed.resolve("now");
   }
 
@@ -528,14 +784,16 @@ export function createPool({ ctx, gateway, clock = systemClock, shutdown }) {
   }
 
   function ended(hold, outcome) {
-    ctx.withdrawWake(wakeKey(hold));
-    ctx.jobs.settle(hold.job, outcome);
+    dropWake(hold);
+    settle(hold.job, outcome);
     forget(hold);
+    // a call may still wait for a grant that could not be noted down
+    hold.granted.resolve();
   }
 
   /** The lease ended by itself. A wake that has not started stays: the agent was promised one, and gets a new emulator. */
   function lapsed(hold, result) {
-    ctx.jobs.settle(hold.job, { status: "succeeded", result });
+    settle(hold.job, { status: "succeeded", result });
     if (isCurrent(hold)) past.set(hold.key, hold);
     forget(hold);
     hold.granted.resolve();
@@ -553,8 +811,15 @@ export function createPool({ ctx, gateway, clock = systemClock, shutdown }) {
     } catch (e) {
       if (!isGone(e)) throw e;
     }
-    const left = hold.until === null ? IDLE_MS : hold.until - clock.now();
-    await gateway.renew(hold.lease, Math.max(1000, Math.min(IDLE_MS, left)), { signal });
+    return confirmGone(hold.lease, leftOf(hold), signal);
+  }
+
+  /** ms; what a renewal may still ask for */
+  const leftOf = ({ until }) => (until === null ? IDLE_MS : Math.max(1000, Math.min(IDLE_MS, until - clock.now())));
+
+  /** After a 404 that may only mean a gateway that has just started. Always throws: 404 when the lease has ended, else 503. */
+  async function confirmGone(lease, ttlMs, signal) {
+    await gateway.renew(lease, ttlMs, { signal });
     throw new GatewayError(503, "WORKER_UNREACHABLE"); // it is there, only not to be read yet
   }
 
@@ -593,7 +858,7 @@ export function createPool({ ctx, gateway, clock = systemClock, shutdown }) {
         misses = 0;
         ms = Math.min(LOOK_MS, hold.until - clock.now());
       } catch {
-        ms = Math.min(LONGEST_PAUSE_MS, 500 * 2 ** ++misses);
+        ms = pauseAfter(++misses);
       }
       await pause(ms, waitSignal(hold));
     }
@@ -613,10 +878,13 @@ export function createPool({ ctx, gateway, clock = systemClock, shutdown }) {
         return null;
       }
       await gateway.renew(lease, Math.min(IDLE_MS, left), { signal });
-      const key = await gateway.handover(lease, { signal });
+      const key = await gateway.handover(lease, { signal }).catch((e) => {
+        if (!isGone(e)) throw e;
+        return confirmGone(lease, leftOf(hold), signal);
+      });
       hold.inUse = true;
       // it has what the wake would tell
-      ctx.withdrawWake(wakeKey(hold));
+      dropWake(hold);
       return { android: hold.android, leftMs: hold.until - clock.now(), access: { url: gateway.url, lease, key, until: new Date(hold.until).toISOString() } };
     } catch (e) {
       if (isGone(e)) return null;
@@ -672,8 +940,9 @@ export function createPool({ ctx, gateway, clock = systemClock, shutdown }) {
     open: (call, wanted) =>
       limited(async (signal, waiting) => {
         const key = keyOf(call);
-        for (;;) {
+        for (let last; ; ) {
           const step = await locked(key, signal, async () => {
+            if (last?.closedByAgent) throw new Error(WITHDRAWN);
             const hold = holds.get(key);
             if (!hold) return { hold: begin(call, wanted ?? past.get(key)?.android ?? (await defaultVersion(signal))) };
             const other = wanted !== undefined && wanted !== hold.android;
@@ -695,6 +964,7 @@ export function createPool({ ctx, gateway, clock = systemClock, shutdown }) {
           });
           if (step.answer) return step.answer;
           const { hold } = step;
+          last = hold;
           hold.sessionKey = call.sessionKey ?? null;
           hold.waiting++;
           try {
@@ -722,12 +992,14 @@ export function createPool({ ctx, gateway, clock = systemClock, shutdown }) {
             const there = await release(hold.lease).catch((e) => {
               throw new Error(`${e.message} The emulator is still yours: call emulator_close again.`);
             });
+            hold.closedByAgent = true;
             ended(hold, { status: "succeeded", result: there ? "closed by the agent" : "the lease ended" });
             return there ? "now" : "ended";
           }
           hold.closing = true;
+          hold.since = clock.now();
           forget(hold);
-          hold.granted.reject(new Error("emulator_close withdrew this request."));
+          hold.granted.reject(new Error(WITHDRAWN));
           return orAborted(hold.closed.promise, signal);
         }),
       ),

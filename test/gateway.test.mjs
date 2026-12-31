@@ -170,6 +170,28 @@ describe("calls that fail", () => {
     await refused(createGateway({ url: fake.url, token: "wrong" }).identity(), 401, "UNAUTHENTICATED");
   });
 
+  test("whether a request is stored is asked without making one", async (t) => {
+    const { client, ask, fake, refused } = await setup(t, { devices: 2 });
+    assert.equal(await client.hasRequest("bx-1"), false);
+    // its own refusal is stored, and is no request
+    assert.equal(await client.hasRequest("bx-1"), false);
+    assert.deepEqual([fake.requests.size, fake.leases.size], [0, 0]);
+    await ask("bx-2");
+    assert.equal(await client.hasRequest("bx-2"), true);
+    fake.occupy();
+    await ask("bx-3");
+    assert.equal(await client.hasRequest("bx-3"), true);
+    assert.equal(await client.hasRequest("bx-4"), false); // refused for the limit
+    const answers = [[503, "NO_CAPACITY", false], [503, "ADMISSION_FAILED", false], [403, "ADMISSION_DENIED", false], [503, "DAEMON_STOPPING"], [429, "TOO_MANY"], [401, "UNAUTHENTICATED"], [403, "FORBIDDEN"]];
+    for (const [status, code, known] of answers) {
+      fake.fault("POST", /lease-requests/, { status, body: { error: { code, message: "x" } } });
+      if (known === undefined) await refused(client.hasRequest("bx-5"), status, code);
+      else assert.equal(await client.hasRequest("bx-5"), known);
+    }
+    fake.fault("POST", /lease-requests/, { status: 404, body: "<html>no such page</html>" });
+    await refused(client.hasRequest("bx-5"), 404, "BAD_ANSWER");
+  });
+
   test("an unknown code gets a general text, and text in place of a code is dropped", async (t) => {
     const { client, fake, refused } = await setup(t);
     fake.fault("GET", /identity/, { status: 418, body: { error: { code: "NEW_CODE", message: "secret note" } } });

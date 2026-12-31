@@ -37,7 +37,8 @@ export async function setup(t, { clock = createClock(), ...options } = {}) {
     await fake.shutdown();
     start();
   };
-  const jobs = () => fake.instance.jobs.map((j) => [j.label, j.status]);
+  /** The label of a lease job ends with the lease, which is another one in every test. */
+  const jobs = () => fake.instance.jobs.map((j) => [j.label.replace(/ wrk_\S+$/, ""), j.status]);
   const calls = (method, path) => gateway.calls.filter((c) => c.method === method && path.test(c.path));
   /** Let time run in steps until the promise ends: the plugin pauses between its attempts. */
   const running = async (promise, step = 1000) => {

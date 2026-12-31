@@ -9,6 +9,7 @@ const LEASES = /^\/v1\/leases$/;
 const ONE_LEASE = /^\/v1\/leases\/[^/]+$/;
 const RENEW = /\/renew$/;
 const HANDOVERS = /\/handovers$/;
+const REFUSED = { status: 401, body: { error: { code: "UNAUTHENTICATED", message: "x" } } };
 const third = { agent: "third", sessionKey: "agent:third:chat:1" };
 
 async function env(t, options) {
@@ -25,6 +26,8 @@ async function env(t, options) {
         await new Promise((resolve) => setTimeout(resolve, 5));
       }
     },
+    /** Requests that could get an emulator; not the question whether there is one. */
+    wishes: () => calls("POST", REQUESTS).filter((c) => !c.body.noWait),
     /** What the connector does while a command runs. */
     renew: ({ url, lease, key }, ttlMs) =>
       fetch(`${url}/v1/leases/${lease}/renew`, {
@@ -197,6 +200,243 @@ describe("a gateway that has just started and does not know its leases yet", () 
     assert.equal(calls("POST", REQUESTS).length, 1);
   });
 
+  test("a request was granted while the plugin was away: no second emulator is requested", async (t) => {
+    const { gateway, leaveWaiting, shutdown, start, clock, instance, calls, passing, say, wishes } = await env(t, { devices: 2 });
+    const busy = [gateway.occupy(), gateway.occupy()];
+    await leaveWaiting();
+    await shutdown();
+    gateway.endLease(busy[0].id);
+    gateway.endLease(busy[1].id);
+    const { id } = only(gateway.leases);
+    gateway.restart();
+    gateway.rebuilding = true;
+    const lists = calls("GET", LEASES).length;
+    start();
+    await until(() => calls("GET", LEASES).length > lists);
+    await clock.advance(20_000);
+    gateway.rebuilding = false;
+    await passing(() => instance.wakeCalls.length === 1, "the wake");
+    assert.equal(accessIn(await say("emulator_open")).lease, id);
+    assert.equal(gateway.leases.size, 1);
+    assert.equal(wishes().length, 1);
+  });
+
+  for (const devices of [2, 1])
+    test(`it grants the request and restarts while the plugin looks for the lease, ${devices} emulator(s): only one stays`, async (t) => {
+      const { gateway, leaveWaiting, reload, clock, instance, calls, passing, say } = await env(t, { devices });
+      const busy = Array.from({ length: devices }, () => gateway.occupy());
+      await leaveWaiting();
+      const lists = calls("GET", LEASES).length;
+      await reload();
+      await until(() => calls("GET", LEASES).length > lists);
+      await clock.advance(50_000);
+      for (const { id } of busy) gateway.endLease(id);
+      only(gateway.leases);
+      gateway.restart();
+      gateway.rebuilding = true;
+      await passing(() => calls("POST", REQUESTS).length === 2, "the request");
+      await clock.advance(30_000);
+      gateway.rebuilding = false;
+      const [first] = gateway.leases.keys();
+      const back = clock.now();
+      await passing(() => !gateway.leases.has(first), "the first emulator to go back");
+      assert.ok(clock.now() - back <= 2 * MINUTE); // by itself it would end after 10
+      await passing(() => instance.wakeCalls.length === 1, "the wake");
+      assert.equal(accessIn(await say("emulator_open")).lease, only(gateway.leases).id);
+      await clock.advance(2 * MINUTE);
+      assert.equal(gateway.leases.size, 1);
+    });
+
+  test("a lost answer left two emulators and the plugin is reloaded: the agent keeps its own, the other goes back", async (t) => {
+    const { say, running, gateway, reload, calls, clock, passing, open } = await env(t, { devices: 2 });
+    gateway.fault("POST", REQUESTS, "lose");
+    const first = say("emulator_open");
+    await until(() => gateway.leases.size === 1 && calls("POST", REQUESTS).length === 1);
+    gateway.restart();
+    const { lease } = accessIn(await running(first));
+    assert.equal(gateway.leases.size, 2);
+    await reload();
+    assert.equal(accessIn(await running(say("emulator_open"))).lease, lease);
+    const start = clock.now();
+    await passing(() => gateway.leases.size === 1, "the release");
+    assert.ok(clock.now() - start <= 2 * MINUTE);
+    assert.equal(only(gateway.leases).id, lease);
+    assert.match(await say("emulator_close"), /^Closed/);
+    assert.deepEqual([gateway.leases.size, open()], [0, []]);
+  });
+
+  /** An answer was lost, so there are two emulators; the agent has the later one. */
+  async function withStray(t) {
+    const it = await env(t, { devices: 2 });
+    it.gateway.fault("POST", REQUESTS, "lose");
+    const first = it.say("emulator_open");
+    await until(() => it.gateway.leases.size === 1 && it.calls("POST", REQUESTS).length === 1);
+    const stray = only(it.gateway.leases).id;
+    it.gateway.restart();
+    const access = accessIn(await it.running(first));
+    assert.equal(it.gateway.leases.size, 2);
+    return { ...it, stray, access };
+  }
+
+  test("the connector gave the agent's emulator back before the reload: the agent does not get the other one", async (t) => {
+    const { gateway, reload, clock, passing, open, say, access } = await withStray(t);
+    const { status } = await fetch(`${access.url}/v1/leases/${access.lease}`, { method: "DELETE", headers: { Authorization: `Bearer ${access.key}` } });
+    assert.equal(status, 202);
+    await reload();
+    const start = clock.now();
+    await passing(() => clock.now() - start >= 5000);
+    assert.doesNotMatch(await say("emulator_status"), /You have an Android/);
+    await passing(() => open().length === 0, "the end of the job");
+    assert.match(await say("emulator_status"), /You have no emulator/);
+    await passing(() => gateway.leases.size === 0, "the release of the other one");
+    assert.ok(clock.now() - start <= 3 * MINUTE);
+  });
+
+  test("only the other emulator is listed after the reload: the agent keeps its own", async (t) => {
+    const { gateway, reload, passing, say, running, access, stray } = await withStray(t);
+    const own = gateway.leases.get(access.lease);
+    gateway.leases.delete(access.lease); // its computer has not reported yet
+    await reload();
+    const answer = say("emulator_open");
+    await passing(() => true);
+    gateway.leases.set(access.lease, own);
+    assert.equal(accessIn(await running(answer)).lease, access.lease);
+    await passing(() => !gateway.leases.has(stray), "the release of the other one");
+    assert.equal(only(gateway.leases).id, access.lease);
+  });
+
+  for (const [name, spoil] of Object.entries({
+    "is not known for a moment": () => ({ status: 404, body: { error: { code: "UNKNOWN_LEASE", message: "x" } } }),
+    "has no time of its grant": (lease) => ({ status: 200, body: { lease: { id: lease } } }),
+  }))
+    test(`the job of the version before does not name the emulator, and the later one ${name}: the agent keeps it`, async (t) => {
+      const { gateway, shutdown, start, instance, say, running, passing, access } = await withStray(t);
+      await shutdown();
+      instance.jobs.at(-1).label = "emulators: lease 34";
+      gateway.fault("GET", new RegExp(`/leases/${access.lease}$`), spoil(access.lease));
+      start();
+      assert.equal(accessIn(await running(say("emulator_open"))).lease, access.lease);
+      await passing(() => gateway.leases.size === 1, "the release of the other one");
+      assert.equal(only(gateway.leases).id, access.lease);
+    });
+
+  test("the question for a request sent again never gets through: the agent is woken all the same, and the emulator is not kept for ever", async (t) => {
+    const { gateway, leaveWaiting, shutdown, start, instance, clock, live, passing, open } = await env(t);
+    const busy = gateway.occupy();
+    await leaveWaiting();
+    await shutdown();
+    gateway.endLease(busy.id);
+    gateway.fault("POST", REQUESTS, "drop", Infinity);
+    start();
+    const from = clock.now();
+    await passing(() => instance.wakeCalls.length === 1, "the wake");
+    assert.ok(clock.now() - from <= 3 * MINUTE);
+    await live(12 * MINUTE);
+    assert.deepEqual([gateway.leases.size, open()], [0, []]);
+  });
+
+  test("the request sent again is found only after the agent was woken: it is cancelled all the same", async (t) => {
+    const { say, gateway, reload, calls, passing, instance, clock } = await env(t);
+    gateway.fault("POST", REQUESTS, "lose");
+    const first = assert.rejects(say("emulator_open"), /being restarted/);
+    await until(() => gateway.leases.size === 1 && calls("POST", REQUESTS).length === 1);
+    gateway.restart();
+    await passing(() => gateway.requests.size === 1, "the request");
+    const again = only(gateway.requests);
+    gateway.fault("POST", REQUESTS, "drop", 9);
+    await reload();
+    await first;
+    await passing(() => instance.wakeCalls.length === 1, "the wake");
+    assert.equal(again.state, "queued");
+    const { lease } = accessIn(await say("emulator_open"));
+    await passing(() => again.state === "cancelled", "the cancel");
+    await clock.advance(MINUTE);
+    assert.equal(only(gateway.leases).id, lease);
+  });
+
+  for (const [name, { booting = false, closed = false }] of Object.entries({
+    "still waits": {},
+    "is being prepared": { booting: true },
+    "still waits, and the agent closes": { closed: true },
+  }))
+    test(`a lost answer left an emulator, the request sent again ${name}, and the plugin is reloaded: nothing is left behind`, async (t) => {
+      const { say, running, gateway, reload, calls, clock, passing, open } = await env(t);
+      gateway.fault("POST", REQUESTS, "lose");
+      const first = assert.rejects(say("emulator_open"), /being restarted/);
+      await until(() => gateway.leases.size === 1 && calls("POST", REQUESTS).length === 1);
+      const { id } = only(gateway.leases);
+      gateway.restart();
+      if (booting) Object.assign(gateway, { holdBoots: true, devices: 2 });
+      await passing(() => gateway.requests.size === 1, "the request");
+      await reload();
+      await first;
+      if (closed) assert.match(await running(say("emulator_close")), /^Closed/);
+      else {
+        const answer = say("emulator_open");
+        if (booting) {
+          await clock.advance(20_000);
+          gateway.finishBoots();
+        }
+        const { lease } = accessIn(await running(answer));
+        if (!booting) assert.equal(lease, id);
+        await passing(() => gateway.leases.size === 1, "the other emulator to go back");
+        assert.equal(only(gateway.leases).id, lease);
+        assert.match(await say("emulator_close"), /^Closed/);
+      }
+      await clock.advance(2 * MINUTE);
+      assert.deepEqual([gateway.leases.size, open()], [0, []]);
+      assert.ok([...gateway.requests.values()].every((r) => ["cancelled", "granted"].includes(r.state)));
+    });
+
+  test("the request sent again is granted while the plugin looks for it: only one emulator stays", async (t) => {
+    const { say, running, gateway, reload, calls, passing, clock } = await env(t);
+    gateway.fault("POST", REQUESTS, "lose");
+    const first = assert.rejects(say("emulator_open"), /being restarted/);
+    await until(() => gateway.leases.size === 1 && calls("POST", REQUESTS).length === 1);
+    const { id } = only(gateway.leases);
+    gateway.restart();
+    await passing(() => gateway.requests.size === 1, "the request");
+    const late = Promise.withResolvers();
+    gateway.fault("GET", LEASES, { until: late.promise });
+    const lists = calls("GET", LEASES).length;
+    await reload();
+    await first;
+    await until(() => calls("GET", LEASES).length > lists);
+    await new Promise((resolve) => setTimeout(resolve, 20)); // the list is made, but not sent
+    gateway.devices = 2;
+    gateway.occupy({ ttlMs: 1 });
+    await clock.advance(1);
+    assert.equal(gateway.leases.size, 2);
+    late.resolve();
+    assert.equal(accessIn(await running(say("emulator_open"))).lease, id);
+    assert.equal(only(gateway.leases).id, id);
+  });
+
+  test("the question for a request sent again does not get through: it is asked again before the agent is woken", async (t) => {
+    const { gateway, leaveWaiting, shutdown, start, instance, passing, calls } = await env(t);
+    const busy = gateway.occupy();
+    await leaveWaiting();
+    await shutdown();
+    gateway.endLease(busy.id);
+    gateway.fault("POST", REQUESTS, "drop", 2);
+    const sent = calls("POST", REQUESTS).length;
+    start();
+    await until(() => calls("POST", REQUESTS).length > sent);
+    assert.equal(instance.wakeCalls.length, 0);
+    await passing(() => instance.wakeCalls.length === 1, "the wake");
+    assert.equal(gateway.leases.size, 1);
+  });
+
+  test("it starts between the renewal and the key: the emulator is kept", async (t) => {
+    const { say, gateway, calls, open } = await env(t, { devices: 2 });
+    const { lease } = accessIn(await say("emulator_open"));
+    gateway.fault("POST", HANDOVERS, { status: 404, body: { error: { code: "UNKNOWN_LEASE", message: "x" } } });
+    await assert.rejects(say("emulator_open"), /still reserved/);
+    assert.deepEqual(open(), ["emulators: lease 34"]);
+    assert.equal(accessIn(await say("emulator_open")).lease, lease);
+    assert.equal(calls("POST", REQUESTS).length, 1);
+  });
+
   test("closed while it is not listed: it goes back when it is", async (t) => {
     const { say, gateway, reload, passing, open } = await env(t);
     await say("emulator_open");
@@ -325,14 +565,14 @@ describe("a restart with an emulator", () => {
 describe("a restart with a request", () => {
   for (const seconds of [1, 119])
     test(`a reload ${seconds} s into the wait: the request keeps its place and the agent is woken once`, async (t) => {
-      const { say, gateway, calls, clock, reload, instance, jobs, leaseOf } = await env(t);
+      const { say, gateway, calls, clock, reload, instance, jobs, leaseOf, passing } = await env(t);
       const busy = gateway.occupy();
       const open = assert.rejects(say("emulator_open"), /being restarted/);
       await until(() => calls("GET", ONE_REQUEST).length === 1);
       await clock.advance(seconds * 1000);
       await reload();
       await open;
-      await until(() => calls("POST", REQUESTS).length === 2);
+      await passing(() => calls("POST", REQUESTS).length === 2, "the request");
       assert.equal(only(gateway.requests).state, "queued");
       assert.equal(instance.wakeCalls.length, 0);
       gateway.endLease(busy.id);
@@ -346,12 +586,12 @@ describe("a restart with a request", () => {
     });
 
   test("an open after the reload joins the request", async (t) => {
-    const { say, gateway, leaveWaiting, reload, calls, instance, ids } = await env(t);
+    const { say, gateway, leaveWaiting, reload, calls, instance, ids, passing } = await env(t);
     const busy = gateway.occupy();
     await leaveWaiting();
     await reload();
     const open = say("emulator_open");
-    await until(() => calls("POST", REQUESTS).length === 2);
+    await passing(() => calls("POST", REQUESTS).length === 2, "the request");
     gateway.endLease(busy.id);
     accessIn(await open);
     assert.equal(ids("tester").size, 1);
@@ -359,7 +599,7 @@ describe("a restart with a request", () => {
   });
 
   test("granted while the server was away: the agent is woken and has 10 whole minutes", async (t) => {
-    const { say, gateway, leaveWaiting, shutdown, start, clock, instance, calls } = await env(t);
+    const { say, gateway, leaveWaiting, shutdown, start, clock, instance } = await env(t);
     const busy = gateway.occupy();
     await leaveWaiting();
     await shutdown();
@@ -369,12 +609,12 @@ describe("a restart with a request", () => {
     start();
     await until(() => instance.wakeCalls.length === 1);
     assert.equal(only(gateway.leases).expiresAt, clock.now() + 10 * MINUTE);
-    assert.equal(calls("POST", REQUESTS).length, 1);
+    assert.equal(gateway.requests.size, 1);
     assert.equal(accessIn(await say("emulator_open")).lease, id);
   });
 
   test("granted and ended while the server was away: a new one is requested under the same id", async (t) => {
-    const { gateway, leaveWaiting, shutdown, start, clock, instance, ids, open } = await env(t);
+    const { gateway, leaveWaiting, shutdown, start, clock, instance, ids, open, passing } = await env(t);
     const busy = gateway.occupy();
     await leaveWaiting();
     await shutdown();
@@ -382,7 +622,7 @@ describe("a restart with a request", () => {
     await clock.advance(11 * MINUTE);
     assert.equal(gateway.leases.size, 0);
     start();
-    await until(() => instance.wakeCalls.length === 1);
+    await passing(() => instance.wakeCalls.length === 1, "the wake");
     assert.equal(gateway.leases.size, 1);
     assert.equal(ids("tester").size, 1);
     assert.deepEqual(open(), ["emulators: lease 34"]);
@@ -402,7 +642,7 @@ describe("a restart with a request", () => {
   });
 
   test("a renewal of the late grant that does not get through does not lose it", async (t) => {
-    const { gateway, leaveWaiting, shutdown, start, instance, say, passing, calls } = await env(t);
+    const { gateway, leaveWaiting, shutdown, start, instance, say, passing } = await env(t);
     const busy = gateway.occupy();
     await leaveWaiting();
     await shutdown();
@@ -411,7 +651,7 @@ describe("a restart with a request", () => {
     gateway.fault("POST", RENEW, "drop");
     start();
     await passing(() => instance.wakeCalls.length === 1, "the wake");
-    assert.equal(calls("POST", REQUESTS).length, 1);
+    assert.equal(gateway.requests.size, 1);
     assert.equal(accessIn(await say("emulator_open")).lease, id);
   });
 
@@ -432,13 +672,13 @@ describe("a restart with a request", () => {
   });
 
   test("older than 2 hours: ended as failed, the agent is told, and its place in the queue is free", async (t) => {
-    const { gateway, leaveWaiting, shutdown, start, clock, instance, calls, jobs } = await env(t);
+    const { gateway, leaveWaiting, shutdown, start, clock, instance, calls, jobs, passing } = await env(t);
     gateway.occupy({ ttlMs: 300 * MINUTE });
     await leaveWaiting();
     await shutdown();
     await clock.advance(121 * MINUTE);
     start();
-    await until(() => instance.wakeCalls.length === 1);
+    await passing(() => instance.wakeCalls.length === 1, "the wake");
     assert.match(instance.wakeCalls[0].prompt, /ended without one\. It is more than 2 hours old/);
     assert.deepEqual(jobs(), [["emulators: queue 34", "failed"]]);
     // sent again only to learn its id
@@ -447,14 +687,14 @@ describe("a restart with a request", () => {
   });
 
   test("older than 2 hours and unknown to the gateway: what is granted for it goes back at once", async (t) => {
-    const { gateway, leaveWaiting, shutdown, start, clock, instance, open } = await env(t);
+    const { gateway, leaveWaiting, shutdown, start, clock, instance, open, passing } = await env(t);
     gateway.occupy({ ttlMs: 30 * MINUTE });
     await leaveWaiting();
     await shutdown();
     gateway.restart();
     await clock.advance(121 * MINUTE);
     start();
-    await until(() => instance.wakeCalls.length === 1);
+    await passing(() => instance.wakeCalls.length === 1, "the wake");
     assert.match(instance.wakeCalls[0].prompt, /more than 2 hours old/);
     assert.deepEqual([gateway.leases.size, open()], [0, []]);
   });
@@ -524,6 +764,112 @@ describe("a restart with a request", () => {
     assert.equal(ids("tester").size, 1);
   });
 
+  test("its job could not be ended before the reload: that is tried a last time", async (t) => {
+    const { say, gateway, leaveWaiting, reload, instance, ctx, logs, open, clock, calls } = await env(t);
+    const busy = gateway.occupy();
+    await leaveWaiting();
+    const { settle } = ctx.jobs;
+    ctx.jobs.settle = () => {
+      throw new Error("SQLITE_BUSY");
+    };
+    gateway.endLease(busy.id);
+    await until(() => logs.some(({ text }) => /could not end the job/.test(text)));
+    await say("emulator_close");
+    ctx.jobs.settle = settle;
+    await reload();
+    assert.deepEqual(open(), []);
+    await clock.advance(2 * MINUTE);
+    assert.equal(instance.wakeCalls.length, 1);
+    assert.equal(calls("POST", REQUESTS).length, 1);
+  });
+
+  test("its agent has the emulator, but that could not be noted down before the reload: it is tried a last time", async (t) => {
+    const { say, gateway, leaveWaiting, reload, instance, ctx, logs, open, clock, passing, calls } = await env(t);
+    const busy = gateway.occupy();
+    await leaveWaiting();
+    const { track } = ctx.jobs;
+    ctx.jobs.track = () => {
+      throw new Error("SQLITE_BUSY");
+    };
+    gateway.endLease(busy.id);
+    await until(() => logs.some(({ text }) => /could not hand over/.test(text)));
+    accessIn(await say("emulator_open"));
+    ctx.jobs.track = track;
+    gateway.endLease(only(gateway.leases).id);
+    gateway.restart();
+    await reload();
+    assert.deepEqual(open(), ["emulators: lease 34"]);
+    await passing(() => open().length === 0, "the end of the job");
+    await clock.advance(2 * MINUTE);
+    assert.equal(instance.wakeCalls.length, 0);
+    assert.equal(calls("POST", REQUESTS).length, 1);
+  });
+
+  test("nobody has the emulator yet and that could not be noted down before the reload: the agent is woken after it", async (t) => {
+    const { say, gateway, leaveWaiting, reload, instance, ctx, logs, open, passing } = await env(t);
+    const busy = gateway.occupy();
+    await leaveWaiting();
+    const { track } = ctx.jobs;
+    ctx.jobs.track = () => {
+      throw new Error("SQLITE_BUSY");
+    };
+    gateway.endLease(busy.id);
+    await until(() => logs.some(({ text }) => /could not hand over/.test(text)));
+    ctx.jobs.track = track;
+    await reload();
+    await passing(() => instance.wakeCalls.length === 1, "the wake");
+    accessIn(await say("emulator_open"));
+    assert.deepEqual(open(), ["emulators: lease 34"]);
+  });
+
+  test("a wake that did not get through before the reload is repeated after it", async (t) => {
+    const { gateway, leaveWaiting, reload, instance, ctx, logs, open, say } = await env(t);
+    const busy = gateway.occupy();
+    await leaveWaiting();
+    ctx.wakeAgent = () => {
+      throw new Error("SQLITE_BUSY");
+    };
+    gateway.endLease(busy.id);
+    await until(() => logs.some(({ text }) => /could not wake/.test(text)));
+    assert.deepEqual(open(), ["emulators: queue 34", "emulators: lease 34"]);
+    await reload();
+    await until(() => instance.wakeCalls.length === 1);
+    accessIn(await say("emulator_open"));
+    assert.deepEqual(open(), ["emulators: lease 34"]);
+  });
+
+  test("the agent could not be told of a refusal before the reload: it still hears of its request", async (t) => {
+    const { gateway, leaveWaiting, reload, instance, ctx, logs, open, passing } = await env(t);
+    const busy = gateway.occupy();
+    await leaveWaiting();
+    ctx.wakeAgent = () => {
+      throw new Error("SQLITE_BUSY");
+    };
+    gateway.fault("GET", ONE_REQUEST, REFUSED);
+    await passing(() => logs.some(({ text }) => /could not wake/.test(text)), "the refusal");
+    // a closing job would say that nobody waits to be woken
+    assert.deepEqual(open(), ["emulators: queue 34"]);
+    await reload();
+    gateway.endLease(busy.id);
+    await passing(() => instance.wakeCalls.length === 1, "the wake");
+  });
+
+  test("the request sent again is refused: the agent is told, and it does not keep its place", async (t) => {
+    const { gateway, leaveWaiting, reload, instance, open, passing, clock } = await env(t);
+    gateway.occupy();
+    await leaveWaiting();
+    await leaveWaiting(other);
+    gateway.fault("POST", REQUESTS, REFUSED);
+    await reload();
+    await passing(() => instance.wakeCalls.length === 1, "the wake");
+    assert.match(instance.wakeCalls[0].prompt, /does not accept the token/);
+    const first = [...gateway.requests.values()][0];
+    await passing(() => first.state === "cancelled", "the cancel");
+    await passing(() => gateway.requests.size === 2, "the request of the next agent");
+    await clock.advance(MINUTE);
+    assert.deepEqual([instance.wakeCalls.length, open()], [1, ["emulators: queue 34"]]);
+  });
+
   test("the gateway alone is restarted and forgets the request: the agent is told", async (t) => {
     const { gateway, leaveWaiting, passing, instance } = await env(t);
     gateway.occupy();
@@ -532,6 +878,30 @@ describe("a restart with a request", () => {
     await passing(() => instance.wakeCalls.length === 1, "the wake");
     assert.match(instance.wakeCalls[0].prompt, /does not know this request any more/);
   });
+});
+
+describe("the gateway grants a request, its answer is lost, and it is restarted", () => {
+  for (const closed of [false, true])
+    test(`${closed ? "closed meanwhile" : "the agent is told"}: the emulator goes back`, async (t) => {
+      const { gateway, leaveWaiting, passing, clock, calls, say, open, instance } = await env(t);
+      const busy = gateway.occupy();
+      await leaveWaiting();
+      const polls = calls("GET", ONE_REQUEST).length;
+      gateway.fault("GET", ONE_REQUEST, "lose");
+      await passing(() => calls("GET", ONE_REQUEST).length > polls, "the next poll");
+      gateway.endLease(busy.id);
+      only(gateway.leases);
+      gateway.restart();
+      const start = clock.now();
+      if (closed) assert.match(await say("emulator_close"), /^Closed/);
+      else {
+        await passing(() => instance.wakeCalls.length === 1, "the wake");
+        assert.match(instance.wakeCalls[0].prompt, /does not know this request any more/);
+      }
+      await passing(() => gateway.leases.size === 0, "the release");
+      assert.ok(clock.now() - start <= 2 * MINUTE); // by itself it would end after 10
+      assert.deepEqual(open(), []);
+    });
 });
 
 describe("a restart while closing", () => {
@@ -547,9 +917,9 @@ describe("a restart while closing", () => {
   }
 
   test("still being prepared: it goes back when it is there, and a new open makes its own request", async (t) => {
-    const { say, gateway, reload, calls, open, instance, ids } = await closing(t);
+    const { say, gateway, reload, calls, open, instance, ids, passing } = await closing(t);
     await reload();
-    await until(() => calls("POST", REQUESTS).length === 2);
+    await passing(() => calls("POST", REQUESTS).length === 2, "the request");
     const next = say("emulator_open");
     await until(() => open().length === 2);
     gateway.finishBoots();
@@ -562,23 +932,55 @@ describe("a restart while closing", () => {
   });
 
   test("granted while the server was away: it goes back at once", async (t) => {
-    const { gateway, shutdown, start, open, instance, calls } = await closing(t);
+    const { gateway, shutdown, start, open, instance } = await closing(t);
     await shutdown();
     gateway.finishBoots();
     assert.equal(gateway.leases.size, 1);
     start();
     await until(() => open().length === 0);
     assert.equal(gateway.leases.size, 0);
-    assert.equal(calls("POST", REQUESTS).length, 1);
+    assert.equal(gateway.requests.size, 1);
+    assert.equal(instance.wakeCalls.length, 0);
+  });
+
+  test("the request sent again is refused: closing goes on until it is cancelled", async (t) => {
+    const { say, gateway, leaveWaiting, reload, passing, open } = await env(t);
+    gateway.occupy();
+    await leaveWaiting();
+    gateway.fault("DELETE", ONE_REQUEST, "drop");
+    assert.match(await say("emulator_close"), /goes straight back/);
+    gateway.fault("POST", REQUESTS, REFUSED);
+    await reload();
+    await passing(() => open().length === 0, "the end");
+    assert.equal(only(gateway.requests).state, "cancelled");
+  });
+
+  test("the closing job could not be noted down before the reload: that is tried a last time", async (t) => {
+    const { say, gateway, leaveWaiting, reload, passing, open, ctx, instance } = await env(t);
+    const busy = gateway.occupy();
+    gateway.holdBoots = true;
+    gateway.endLease(busy.id);
+    await leaveWaiting();
+    const { track } = ctx.jobs;
+    ctx.jobs.track = () => {
+      throw new Error("SQLITE_BUSY");
+    };
+    assert.match(await say("emulator_close"), /goes straight back/);
+    ctx.jobs.track = track;
+    await reload();
+    assert.deepEqual(open(), ["emulators: closing"]);
+    gateway.finishBoots();
+    await passing(() => open().length === 0, "the release");
+    assert.equal(gateway.leases.size, 0);
     assert.equal(instance.wakeCalls.length, 0);
   });
 
   test("old: the job ends, and only the same request is sent for it", async (t) => {
-    const { shutdown, start, clock, open, ids } = await closing(t);
+    const { shutdown, start, clock, open, ids, passing } = await closing(t);
     await shutdown();
     await clock.advance(121 * MINUTE);
     start();
-    await until(() => open().length === 0);
+    await passing(() => open().length === 0, "the end");
     assert.equal(ids("tester").size, 1);
   });
 });
@@ -600,7 +1002,7 @@ describe("a crash", () => {
   async function recovers(it, wakes) {
     const { start, instance, say, gateway, open } = it;
     start();
-    await until(() => instance.wakeCalls.length === wakes && open().length === 1, { what: "the wake" });
+    await it.passing(() => instance.wakeCalls.length === wakes && open().length === 1, "the wake");
     assert.deepEqual(open(), ["emulators: lease 34"]);
     assert.equal(accessIn(await say("emulator_open")).lease, only(gateway.leases).id);
     assert.equal(it.ids("tester").size, 1);

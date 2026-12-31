@@ -37,10 +37,12 @@ const quote = (value) => `'${String(value).replaceAll("'", `'\\''`)}'`;
  * - The file is checked before every start: the agent can write to the cache.
  * - A download gets a name of its own and is moved into place, so two commands
  *   at once never see half a file.
- * - The key is out of the environment while other programs run.
+ * - The key is out of the environment while other programs run. A variable that
+ *   came from the environment stays exported when it is set, hence the first line.
  * - Exit code 75: the emulator was not reached, the agent's command did not run.
  */
 const SCRIPT = [
+  `unset _k`,
   `_k=$EMULATOR_ACCESS _u=$1 _s=$2 _m=$(umask) _t=`,
   `unset EMULATOR_ACCESS`,
   `shift 2`,
