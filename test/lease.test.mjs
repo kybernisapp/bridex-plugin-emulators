@@ -319,7 +319,8 @@ describe("the sandbox of macOS", { skip: process.platform !== "darwin" && "only 
     const allowed = [home, tmp].map((dir) => `(subpath ${JSON.stringify(realpathSync(dir))})`).join(" ");
     const profile = `(version 1) (allow default) (deny file-write*) (allow file-write* ${allowed} (literal "/dev/null"))`;
     const script = 'adb shell hello; touch "$HOME/yes" "$TMPDIR/yes" && rm "$TMPDIR/yes"; touch "$1/no" 2>/dev/null || echo denied';
-    const { code, stdout, stderr } = await run(["--", "sh", "-c", script, "sh", root], {}, ["/usr/bin/sandbox-exec", "-p", profile]);
+    // "npm run coverage" has every Node write its report to a folder outside; undefined keeps spawn from passing that on
+    const { code, stdout, stderr } = await run(["--", "sh", "-c", script, "sh", root], { NODE_V8_COVERAGE: undefined }, ["/usr/bin/sandbox-exec", "-p", profile]);
     assert.deepEqual([code, stdout, stderr], [0, "hello\ndenied\n", ""]);
     assert.ok(existsSync(join(home, "yes")) && !existsSync(join(root, "no")));
     assert.equal(keptFor(), 600_000);

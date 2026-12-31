@@ -180,9 +180,10 @@
 - [x] run targeted tests - must pass before task 12
 
 ### Task 12: Verify acceptance criteria
-- [ ] verify all requirements from Overview are implemented
-- [ ] verify that no file holds an internal address, name, token or key, and that `connect.mjs` imports only `node:` modules
-- [ ] run all Validation Commands, including the full test suite
+- [x] verify all requirements from Overview are implemented
+- [x] verify that no file holds an internal address, name, token or key, and that `connect.mjs` imports only `node:` modules
+- [x] run all Validation Commands, including the full test suite
+- [x] ➕ the sandbox test runs its connector without `NODE_V8_COVERAGE`: under `npm run coverage` Node wrote its reports outside the allowed folders and the test failed
 
 ### Task 13: [Final] Update documentation
 - [ ] write `README.md`: what it does, the four tools, setup with a token of the gateway and `lease.maxPerRequester`, what an agent token allows and why agents never see it, the time limit and what it does not stop, the live test, release steps (version, commit)
