@@ -1,0 +1,19 @@
+{
+  "name": "bridex-plugin-emulators",
+  "version": "0.1.0",
+  "description": "Android emulators from a shared Simlock pool for Bridex agents",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "test": "node --test \"test/*.test.mjs\"",
+    "check": "find . -name '*.mjs' -not -path './node_modules/*' -not -path './.loopai/*' -print0 | xargs -0 -n 1 node --check",
+    "coverage": "node --test --experimental-test-coverage --test-coverage-lines=80 --test-coverage-exclude=\"test/**\" \"test/*.test.mjs\""
+  },
+  "devDependencies": {
+    "ws": "8.23.4",
+    "zod": "4.6.7"
+  }
+}

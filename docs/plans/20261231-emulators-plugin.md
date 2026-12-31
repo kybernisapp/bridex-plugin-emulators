@@ -81,14 +81,14 @@
 ## Implementation Steps
 
 ### Task 1: Repository skeleton and the gateway client
-- [ ] create `package.json` (`type: module`, private, `version` 0.1.0, `engines.node >= 22`; scripts `test` = `node --test "test/*.test.mjs"`, `check` = `node --check` over every `.mjs` file, `coverage` = the tests with `--experimental-test-coverage --test-coverage-lines=80`) with exact dev dependencies `zod` 4 and `ws` 8, and commit `package-lock.json`
-- [ ] create `gateway.mjs`: a client over the global `fetch` with `requestLease`, `waitRequest`, `cancelRequest`, `leases`, `lease`, `renew`, `release`, `handover`, `exec`, `identity`, `catalog`, each with a time limit; `Content-Type: application/json` on every body; `https:` only, `http:` for loopback addresses
-- [ ] throw `GatewayError { status, code }` with a message written by the plugin for every known code and a general one otherwise; the gateway's own text goes nowhere, because it can name leases of other agents of the instance
-- [ ] create `test/fakes.mjs` with the fake `ctx` and the fake gateway without its tunnel: requests, queue, idempotent replay, grants, TTL, handover scope, exec stream, 415 without the content type
-- [ ] let the fakes fail a test when the pool's token appears in a tool answer, log line, error, job or wake prompt, or the one-device key anywhere but in the answer of `emulator_open`; test that a planted leak fails
-- [ ] write tests for the client: success of every call, exec stream split across chunks
-- [ ] write tests for errors: JSON errors, non-JSON answers, time-out, refused connection, plain `http:` address, a message with another agent's lease
-- [ ] run targeted tests - must pass before task 2
+- [x] create `package.json` (`type: module`, private, `version` 0.1.0, `engines.node >= 22`; scripts `test` = `node --test "test/*.test.mjs"`, `check` = `node --check` over every `.mjs` file, `coverage` = the tests with `--experimental-test-coverage --test-coverage-lines=80`) with exact dev dependencies `zod` 4 and `ws` 8, and commit `package-lock.json`
+- [x] create `gateway.mjs`: a client over the global `fetch` with `requestLease`, `waitRequest`, `cancelRequest`, `leases`, `lease`, `renew`, `release`, `handover`, `exec`, `identity`, `catalog`, each with a time limit; `Content-Type: application/json` on every body; `https:` only, `http:` for loopback addresses
+- [x] throw `GatewayError { status, code }` with a message written by the plugin for every known code and a general one otherwise; the gateway's own text goes nowhere, because it can name leases of other agents of the instance
+- [x] create `test/fakes.mjs` with the fake `ctx` and the fake gateway without its tunnel: requests, queue, idempotent replay, grants, TTL, handover scope, exec stream, 415 without the content type
+- [x] let the fakes fail a test when the pool's token appears in a tool answer, log line, error, job or wake prompt, or the one-device key anywhere but in the answer of `emulator_open`; test that a planted leak fails
+- [x] write tests for the client: success of every call, exec stream split across chunks
+- [x] write tests for errors: JSON errors, non-JSON answers, time-out, refused connection, plain `http:` address, a message with another agent's lease
+- [x] run targeted tests - must pass before task 2
 
 ### Task 2: Settings, health check and the connect command
 - [ ] create `plugin.yaml`: `name: emulators`, `version` equal to `package.json`, `kind: integration`, `config_schema` with `url` and `token` (`secret: true`), both required
@@ -114,6 +114,7 @@
 - [ ] poll while there are own jobs: on a grant track the lease job, wake the agent in its conversation (`key: emulators:<id>`, no `sessionKey` when it is null), then settle the queue job; `emulator_open` by the woken agent returns the command and withdraws a wake that has not started
 - [ ] on a request that failed, was cancelled by someone else or is unknown to the gateway wake the agent once with the reason and settle the job as failed; network errors and 503 keep it
 - [ ] `emulator_close` cancels a waiting request; on 409 without a lease track `emulators: closing` with the same id and settle the queue job: the poller releases the lease as soon as it is granted and wakes nobody, and a new `emulator_open` starts its own request
+- [ ] ➕ only one request of an instance can wait at the gateway (see ⚠️ under Technical Details): when an own request already waits, a 409 `REQUESTER_ALREADY_LEASED` keeps the queue job, and the poller sends the request again, oldest job first, when the one before it is over; the same 409 without an own waiting request is the limit and is reported; test it with two and three agents
 - [ ] write tests for the queue, the wake-up, a failed request, the woken agent's open
 - [ ] write tests for close while queued, while booting, at the moment of the grant, and with a release that fails at first
 - [ ] run targeted tests - must pass before task 5
@@ -205,6 +206,8 @@
 | `GET /v1/identity`, `GET /v1/catalog?platform=android` | for the check and the list of versions |
 
 A body without `Content-Type: application/json` gets 415. Errors: `{"error":{"code","message"}}`: 401 `UNAUTHENTICATED`, 403 `FORBIDDEN`, 404 `UNKNOWN_LEASE`, 409 `REQUESTER_ALREADY_LEASED` / `IDEMPOTENCY_CONFLICT` / `EXEC_LEASE_ENDED`, 422 `UNKNOWN_MODEL` / `RUNTIME_MISSING` / `PASSTHROUGH_REFUSED`, 503 `NO_CAPACITY` / `WORKER_UNREACHABLE` (the lease is still valid, retry). A lease id contains a dot and is passed back as it came.
+
+⚠️ **One waiting request per instance** (found in Task 1 in the source of Simlock 0.13.0, `leasing/wait-queue.js`, `requesterLimitDecision`; not checked on the running gateway): a requester that has a request in the queue or being prepared gets 409 `REQUESTER_ALREADY_LEASED` for the next one on the same platform, whatever `lease.maxPerRequester` is. All agents of an instance are one requester. The fake gateway does the same.
 
 **Tunnel**: WebSocket `GET /v1/leases/<id>/tunnel` with the key. One binary message per frame: tag byte, 4-byte big-endian connection number, payload; 65541 bytes at most.
 
