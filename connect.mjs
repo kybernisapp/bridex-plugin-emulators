@@ -404,9 +404,9 @@ const UNFINISHED = "adb-new-";
 const USE_PATH = "Put adb (Android platform-tools) into PATH.";
 
 /** Run a program; gives its output, or null when it fails or takes too long. */
-const output = (file, args, { env, timeout }) =>
+const output = (file, args, { env, timeout, signal }) =>
   new Promise((resolve) => {
-    execFile(file, args, { env, timeout, killSignal: "SIGKILL" }, (error, stdout) => resolve(error ? null : stdout));
+    execFile(file, args, { env, timeout, signal, killSignal: "SIGKILL" }, (error, stdout) => resolve(error ? null : stdout));
   });
 
 /** The programs of that name in `PATH`, in its order. */
@@ -474,6 +474,7 @@ async function removeLeftovers(cache, before) {
  * @param {typeof ADB_PINS} [options.pins]
  * @param {typeof SYSTEM_CLOCK} [options.clock]
  * @param {Partial<typeof ADB_TIMES>} [options.times]
+ * @param {AbortSignal} [options.signal] ends the search early, with some error
  * @returns {Promise<{ path: string, env: Record<string, string> }>} `env`: what
  *   this `adb` needs in its environment; not for the agent's command
  */
@@ -483,10 +484,11 @@ export async function ensureAdb({
   pins = ADB_PINS,
   clock = SYSTEM_CLOCK,
   times = {},
+  signal = new AbortController().signal,
 } = {}) {
   const { answerMs, downloadMs, pauseMs, unpackMs, leftoverMs } = { ...ADB_TIMES, ...times };
   const answers = async (adb) => {
-    const text = await output(adb.path, ["version"], { env: { ...env, ...adb.env }, timeout: answerMs });
+    const text = await output(adb.path, ["version"], { env: { ...env, ...adb.env }, timeout: answerMs, signal });
     return text?.includes("Android Debug Bridge") ?? false;
   };
 
@@ -517,11 +519,11 @@ export async function ensureAdb({
     temporary = await mkdtemp(join(cache, UNFINISHED));
     const fresh = join(temporary, "adb");
     await mkdir(fresh);
-    const contents = await Promise.all(pin.files.map((file) => download(file, { signal: stop.signal, clock, downloadMs, pauseMs })));
+    const contents = await Promise.all(pin.files.map((file) => download(file, { signal: AbortSignal.any([stop.signal, signal]), clock, downloadMs, pauseMs })));
     for (const [i, bytes] of contents.entries()) {
       const archive = join(temporary, `archive-${i}`);
       await writeFile(archive, bytes);
-      if ((await output(tool, pin.unpack(archive, fresh), { env, timeout: unpackMs })) === null) {
+      if ((await output(tool, pin.unpack(archive, fresh), { env, timeout: unpackMs, signal })) === null) {
         throw new Error(`${pin.tool} cannot unpack the downloaded adb. ${USE_PATH}`);
       }
     }
@@ -576,6 +578,8 @@ async function endGroup(pid) {
 function supervise() {
   /** The first process of every group that may still have one, in the order of their start. */
   const groups = new Set();
+  /** The first process of the program that was started last. */
+  let last;
   let folder;
   let ending = false;
 
@@ -593,7 +597,9 @@ function supervise() {
   process.on("message", ({ id, file, args, env, quiet, ...rest }) => {
     if (ending) return;
     if (rest.folder) return void (folder = rest.folder);
+    if (rest.signal) return void (groups.has(last) && signalGroup(last, rest.signal));
     const child = spawn(file, args, { env, detached: true, stdio: quiet ? "ignore" : "inherit" });
+    last = child.pid;
     if (child.pid) {
       groups.add(child.pid);
       tell({ id, pid: child.pid });
@@ -614,8 +620,10 @@ function supervise() {
  * @param {{ env: NodeJS.ProcessEnv, folder: string }} options `folder` is removed at the end
  * @returns {{
  *   run(program: { file: string, args: string[], env: NodeJS.ProcessEnv, quiet?: boolean }): Promise<{ code?: number | null, signal?: string | null, error?: string }>,
+ *   signal(name: string): void,
  *   close(): Promise<void>,
- * }} `run` gives how the program ended and never rejects
+ * }} `run` gives how the program ended and never rejects; `signal` goes to the
+ *   process group of the program that was started last
  */
 function startSupervisor({ env, folder }) {
   // a group of its own: a signal to the connector's whole group must not reach it
@@ -660,6 +668,7 @@ function startSupervisor({ env, folder }) {
         waiting.set(++lastId, resolve);
         send({ id: lastId, ...program });
       }),
+    signal: (name) => send({ signal: name }),
     async close() {
       if (child.connected) child.disconnect();
       await closed;
@@ -719,6 +728,16 @@ async function freePort() {
 /** The emulator was not reached or was lost; the message is for the agent. */
 class NoEmulator extends Error {}
 
+/** Rejects with the signal's reason, and never when there is no signal. For races only. */
+function whenAborted(signal) {
+  const stopped = new Promise((_, reject) => {
+    if (signal?.aborted) reject(signal.reason);
+    signal?.addEventListener("abort", () => reject(signal.reason), { once: true });
+  });
+  stopped.catch(() => {}); // it may come when nobody waits any more
+  return stopped;
+}
+
 /**
  * An `adb` server of its own that reaches the leased emulator and nothing else.
  *
@@ -729,14 +748,17 @@ class NoEmulator extends Error {}
  * @param {typeof SYSTEM_CLOCK} [options.clock]
  * @param {Partial<typeof SESSION_TIMES>} [options.times]
  * @param {Partial<typeof TUNNEL_TIMES>} [options.tunnelTimes]
+ * @param {AbortSignal} [options.signal] ends the wait for the device; rejects with its reason
  * @returns {Promise<{
  *   run(file: string, args: string[]): Promise<{ code?: number | null, signal?: string | null, error?: string }>,
+ *   signal(name: string): void,
  *   lost: Promise<string>,
  *   close(): Promise<void>,
  * }>} `lost`: why the emulator is out of reach from now on. Rejects with
  *   `NoEmulator` when the device was not ready in time; then nothing is left.
  */
-export async function openSession({ access, adb, env, clock = SYSTEM_CLOCK, times = {}, tunnelTimes }) {
+export async function openSession({ access, adb, env, clock = SYSTEM_CLOCK, times = {}, tunnelTimes, signal }) {
+  const stopped = whenAborted(signal);
   const { readyMs, probeMs, pauseMs } = { ...SESSION_TIMES, ...times };
   const plain = { ...env };
   for (const name of ADB_VARIABLES) delete plain[name];
@@ -805,9 +827,10 @@ export async function openSession({ access, adb, env, clock = SYSTEM_CLOCK, time
         resolve(`${what} did not answer within ${Math.round(readyMs / 1000)} seconds.`);
       }, readyMs);
     });
-    const problem = await Promise.race([lost, late, prepare().then((ready) => (ready ? null : lost))]);
-    clock.clearTimeout(limit);
-    stop.abort();
+    const problem = await Promise.race([stopped, lost, late, prepare().then((ready) => (ready ? null : lost))]).finally(() => {
+      clock.clearTimeout(limit);
+      stop.abort();
+    });
     if (problem !== null) throw new NoEmulator(problem);
 
     const commandEnv = {
@@ -816,43 +839,146 @@ export async function openSession({ access, adb, env, clock = SYSTEM_CLOCK, time
       ANDROID_SERIAL: serial,
       ANDROID_ADB_SERVER_PORT: String(port),
     };
-    return { run: (file, args) => supervisor.run({ file, args, env: commandEnv }), lost, close };
+    return { run: (file, args) => supervisor.run({ file, args, env: commandEnv }), signal: supervisor.signal, lost, close };
   } catch (e) {
     await close();
     throw e;
   }
 }
 
+// -- the lease --------------------------------------------------------------
+
+export const LEASE_TIMES = {
+  /** between two renewals */
+  everyMs: 30_000,
+  /** what a renewal asks for; so a connector that was killed holds the emulator no longer than this */
+  ttlMs: 90_000,
+  /** what the last renewal asks for: the time until the agent's next command */
+  keepMs: 600_000,
+  /** one call; less than `everyMs` */
+  callMs: 25_000,
+};
+
+/**
+ * Keeps the lease while the connector runs. It starts at once.
+ *
+ * A renewal sets the end of the lease to now plus its time, so a late one can
+ * shorten what a newer one gave: there is one at a time.
+ *
+ * @param {object} options
+ * @param {{ url: string, lease: string, key: string, until: string }} options.access no renewal goes past `until`
+ * @param {typeof SYSTEM_CLOCK} [options.clock]
+ * @param {Partial<typeof LEASE_TIMES>} [options.times]
+ * @returns {{
+ *   first: Promise<void>,
+ *   lost: Promise<string>,
+ *   end(options?: { release?: boolean }): Promise<boolean>,
+ * }} `first`: the first renewal is over, well or not. `lost`: why the emulator
+ *   may not be used any more. `end` renews for the last time or gives the
+ *   emulator back, and says whether that worked. None of them rejects.
+ */
+export function keepLease({ access: { url, lease, key, until }, clock = SYSTEM_CLOCK, times = {} }) {
+  const { everyMs, ttlMs, keepMs, callMs } = { ...LEASE_TIMES, ...times };
+  const leaseUrl = `${url.replace(/\/+$/, "")}/v1/leases/${encodeURIComponent(lease)}`;
+  const deadline = Date.parse(until);
+  const lost = Promise.withResolvers();
+  let state = "kept"; // or "lost", or "gone": the gateway said so
+  let ending = false;
+  let running = null;
+  let expiry;
+
+  /** The HTTP status, or 0 without an answer. */
+  async function call(method, path = "", body) {
+    const stop = new AbortController();
+    const timer = clock.setTimeout(() => stop.abort(), callMs);
+    try {
+      const answer = await fetch(leaseUrl + path, {
+        method,
+        headers: { Authorization: `Bearer ${key}`, ...(body && { "Content-Type": "application/json" }) },
+        body: body && JSON.stringify(body),
+        redirect: "manual",
+        signal: stop.signal,
+      });
+      await answer.body?.cancel();
+      return answer.status;
+    } catch {
+      return 0;
+    } finally {
+      clock.clearTimeout(timer);
+    }
+  }
+
+  function stopTimers() {
+    clock.clearInterval(interval);
+    clock.clearTimeout(limit);
+    clock.clearTimeout(expiry);
+  }
+
+  function lose(message, as = "lost") {
+    stopTimers();
+    state = as;
+    lost.resolve(message);
+  }
+
+  /** Without another renewal the lease has ended by then. */
+  function expectEnd(from) {
+    clock.clearTimeout(expiry);
+    const message = `The emulator pool could not be reached for ${Math.round(ttlMs / 1000)} seconds, so the emulator may be gone.`;
+    expiry = clock.setTimeout(() => lose(message), from + ttlMs - clock.now());
+  }
+
+  async function renew(ms) {
+    const from = clock.now();
+    const status = await call("POST", "/renew", { ttlMs: Math.min(ms, deadline - from) });
+    if ([401, 403, 404].includes(status)) lose("The emulator has gone back to the pool.", "gone");
+    if (status !== 200) return false;
+    if (state === "kept" && !ending) expectEnd(from);
+    return true;
+  }
+
+  function tick() {
+    if (running || clock.now() >= deadline) return;
+    running = renew(ttlMs).finally(() => (running = null));
+  }
+
+  const interval = clock.setInterval(tick, everyMs);
+  const limit = clock.setTimeout(
+    () => lose("Your time with the emulator is over. Call emulator_open to get a new one."),
+    deadline - clock.now(),
+  );
+  expectEnd(clock.now());
+  tick();
+
+  return {
+    first: Promise.resolve(running).then(() => {}),
+    lost: lost.promise,
+    async end({ release = false } = {}) {
+      ending = true;
+      stopTimers();
+      await running;
+      if (state === "gone") return false;
+      if (release) return (await call("DELETE")) === 202;
+      return state === "kept" && clock.now() < deadline && renew(keepMs);
+    },
+  };
+}
+
 // -- the connector ----------------------------------------------------------
 
-const USAGE = "Usage: EMULATOR_ACCESS=... node connect.mjs -- <command> [arguments]";
+const USAGE = "Usage: EMULATOR_ACCESS=... node connect.mjs [--close] -- <command> [arguments]";
 const EXIT_USAGE = 64;
 const EXIT_NO_EMULATOR = 75;
-const RELEASE_MS = 10_000;
 
 /** What the connect command hands over; the error does not repeat it. */
 function readAccess(packed) {
   try {
     const { url, lease, key, until } = JSON.parse(Buffer.from(packed, "base64url").toString());
     if (![url, lease, key, until].every((value) => value && typeof value === "string")) throw new Error();
-    if (!/^https?:$/.test(new URL(url).protocol)) throw new Error();
+    if (!/^https?:$/.test(new URL(url).protocol) || Number.isNaN(Date.parse(until))) throw new Error();
     return { url, lease, key, until };
   } catch {
     return null;
   }
-}
-
-/** Give the emulator back. When that fails, the lease ends by its own time. */
-async function release({ url, lease, key }) {
-  try {
-    const answer = await fetch(`${url.replace(/\/+$/, "")}/v1/leases/${encodeURIComponent(lease)}`, {
-      method: "DELETE",
-      headers: { Authorization: `Bearer ${key}` },
-      redirect: "manual",
-      signal: AbortSignal.timeout(RELEASE_MS),
-    });
-    await answer.body?.cancel();
-  } catch {}
 }
 
 /** The exit code as a shell gives it. */
@@ -865,6 +991,14 @@ function exitCode({ code, signal, error }, file) {
   return signal ? 128 + constants.signals[signal] : code;
 }
 
+/** SIGINT or SIGTERM came before the command was started. */
+class Interrupted extends Error {
+  constructor(signal) {
+    super(signal);
+    this.exitCode = 128 + constants.signals[signal];
+  }
+}
+
 /**
  * Run the agent's command with its emulator; gives the exit code.
  *
@@ -875,39 +1009,56 @@ function exitCode({ code, signal, error }, file) {
  * @param {typeof SYSTEM_CLOCK} [options.clock]
  * @param {Partial<typeof SESSION_TIMES>} [options.times]
  * @param {Partial<typeof TUNNEL_TIMES>} [options.tunnelTimes]
+ * @param {Partial<typeof LEASE_TIMES>} [options.leaseTimes]
  */
-export async function runSession({ args = process.argv.slice(2), env = process.env, adbOptions, clock = SYSTEM_CLOCK, times, tunnelTimes } = {}) {
+export async function runSession({ args = process.argv.slice(2), env = process.env, adbOptions, clock = SYSTEM_CLOCK, times, tunnelTimes, leaseTimes } = {}) {
   const packed = env.EMULATOR_ACCESS;
   delete env.EMULATOR_ACCESS;
-  const [dashes, file, ...rest] = args;
+  const closing = args[0] === "--close";
+  const [dashes, file, ...rest] = closing ? args.slice(1) : args;
   const access = packed && readAccess(packed);
   if (!access || dashes !== "--" || !file) {
     console.error(`emulator: ${access || !packed ? USAGE : "EMULATOR_ACCESS is damaged: copy the command of emulator_open again."}`);
     return EXIT_USAGE;
   }
 
+  const stop = new AbortController();
+  const stopped = whenAborted(stop.signal);
   let session;
+  let release = closing;
+  const onSignal = (signal) => (session ? session.signal(signal) : stop.abort(new Interrupted(signal)));
+  for (const signal of ["SIGINT", "SIGTERM"]) process.on(signal, onSignal);
+  const keeper = keepLease({ access, clock, times: leaseTimes });
+  keeper.lost.then((message) => stop.abort(new NoEmulator(message)));
+
+  let result;
   try {
-    const adb = await ensureAdb({ env, clock, ...adbOptions });
-    session = await openSession({ access, adb, env, clock, times, tunnelTimes });
-  } catch (e) {
-    // without an adb of its own the agent can help itself, and needs the emulator for that
-    if (e instanceof NoEmulator) await release(access);
-    console.error(`emulator: ${e.message}`);
-    return EXIT_NO_EMULATOR;
-  }
-  try {
+    await Promise.race([keeper.first, stopped]);
+    const adb = await ensureAdb({ env, clock, signal: stop.signal, ...adbOptions });
+    session = await openSession({ access, adb, env, clock, times, tunnelTimes, signal: stop.signal });
     const lost = session.lost.then((message) => {
       throw new NoEmulator(message);
     });
-    return exitCode(await Promise.race([session.run(file, rest), lost]), file);
+    result = exitCode(await Promise.race([session.run(file, rest), lost, stopped]), file);
   } catch (e) {
-    if (!(e instanceof NoEmulator)) throw e;
-    console.error(`emulator: ${e.message}`);
-    return EXIT_NO_EMULATOR;
-  } finally {
-    await session.close();
+    const reason = stop.signal.aborted ? stop.signal.reason : e;
+    if (reason instanceof Interrupted) {
+      result = reason.exitCode;
+    } else {
+      // an emulator that does not answer is no use; without an adb the agent can help itself and needs it
+      if (!session && reason instanceof NoEmulator) release = true;
+      console.error(`emulator: ${reason.message}`);
+      result = EXIT_NO_EMULATOR;
+    }
   }
+  // from here on nothing changes the exit code
+  await session?.close().catch(() => {});
+  const kept = await keeper.end({ release });
+  if (!kept && !release && result !== EXIT_NO_EMULATOR) {
+    console.error("emulator: could not keep the emulator for your next command: call emulator_open before it.");
+  }
+  for (const signal of ["SIGINT", "SIGTERM"]) process.off(signal, onSignal);
+  return result;
 }
 
 async function main() {

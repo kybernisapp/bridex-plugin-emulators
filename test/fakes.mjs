@@ -424,6 +424,7 @@ export async function createFakeGateway({ guard, clock = createClock(), devices 
 
   const gateway = {
     token,
+    clock,
     url: "",
     requests,
     leases,

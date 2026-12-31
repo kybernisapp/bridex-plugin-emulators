@@ -165,13 +165,13 @@
 - [x] run targeted tests - must pass before task 10
 
 ### Task 10: Connector, the agent's command and the lease
-- [ ] renew to 90 s as the very first action, before getting `adb`, then every 30 s, one renewal at a time and never past the deadline in `EMULATOR_ACCESS`; at the deadline, when the lease is gone, or after 90 s without a renewal, stop the command and exit 75 with the reason
-- [ ] run the command after `--` with `ANDROID_SERIAL` and `ANDROID_ADB_SERVER_PORT`; return its exit code (128 + n for a signal); pass SIGINT and SIGTERM on to its process group
-- [ ] at the end wait for a running renewal, then renew once for 10 minutes, or release with `--close`; leave no processes and no temporary files; a failed clean-up never changes the exit code
-- [ ] write tests for exit codes 0, 5 and a signal, SIGTERM to the connector, `--close`, no command given, a failed last renewal
-- [ ] write tests for a lease that ends in the middle, the deadline, a slow renewal at the end, SIGKILL before and after the first renewal, and that the real intervals are 30 s and 90 s
-- [ ] write the macOS sandbox test: writes denied except HOME and `$TMPDIR`
-- [ ] run targeted tests - must pass before task 11
+- [x] renew to 90 s as the very first action, before getting `adb`, then every 30 s, one renewal at a time and never past the deadline in `EMULATOR_ACCESS`; at the deadline, when the lease is gone, or after 90 s without a renewal, stop the command and exit 75 with the reason
+- [x] run the command after `--` with `ANDROID_SERIAL` and `ANDROID_ADB_SERVER_PORT`; return its exit code (128 + n for a signal); pass SIGINT and SIGTERM on to its process group
+- [x] at the end wait for a running renewal, then renew once for 10 minutes, or release with `--close`; leave no processes and no temporary files; a failed clean-up never changes the exit code
+- [x] write tests for exit codes 0, 5 and a signal, SIGTERM to the connector, `--close`, no command given, a failed last renewal
+- [x] write tests for a lease that ends in the middle, the deadline, a slow renewal at the end, SIGKILL before and after the first renewal, and that the real intervals are 30 s and 90 s
+- [x] write the macOS sandbox test: writes denied except HOME and `$TMPDIR`
+- [x] run targeted tests - must pass before task 11
 
 ### Task 11: The whole path and the live test
 - [ ] write a test of the whole path on the fakes: `emulator_open`, run the returned command in a clean environment, a second command on the same emulator, `emulator_close`
@@ -255,7 +255,9 @@ Each direction starts with a window of 262144 bytes. Close codes: 4001 the lease
 
 In a Debian address `+` is written `%2B` when a server asks for it. Libraries lie in `usr/lib/<arch>-linux-gnu` and its `android` folder, `adb` in `usr/lib/android-sdk/platform-tools`; the library path is set only for `adb`, never for the agent's command: `ensureAdb` returns `{ path, env }`, `env` being what `adb` alone needs. Checked in Task 8 with all pinned files: they download and `adb version` answers on macOS ARM64 and, as an unprivileged user in `node:22-bookworm-slim`, on Linux ARM64 and x86-64.
 
-**The adb session** (built in Task 9; checked with `adb` 33 on macOS and Debian's 29.0.6 on Linux ARM64 against a made-up device that speaks the `adb` protocol, not against a real emulator): `openSession` returns `{ run, lost, close }`, `runSession` uses it and already gives 75 when the emulator is lost in the middle, 128 + n for a signal, 127 and 126 for a command that cannot run, 64 for wrong use. The supervisor is `connect.mjs --supervise`; it also removes the session's folder, so SIGKILL leaves no files either. A client gets the server as `ADB_SERVER_SOCKET=tcp:127.0.0.1:<port>`: with a plain port `adb` starts a server of its own when it finds none, and that one would stay. When no `adb` can be had, the exit code is 75 but the lease is kept, because the agent can put one into `PATH`. `--close` is still refused as wrong use until Task 10.
+**The adb session** (built in Task 9; checked with `adb` 33 on macOS and Debian's 29.0.6 on Linux ARM64 against a made-up device that speaks the `adb` protocol, not against a real emulator): `openSession` returns `{ run, lost, close }`, `runSession` uses it and already gives 75 when the emulator is lost in the middle, 128 + n for a signal, 127 and 126 for a command that cannot run, 64 for wrong use. The supervisor is `connect.mjs --supervise`; it also removes the session's folder, so SIGKILL leaves no files either. A client gets the server as `ADB_SERVER_SOCKET=tcp:127.0.0.1:<port>`: with a plain port `adb` starts a server of its own when it finds none, and that one would stay. When no `adb` can be had, the exit code is 75 but the lease is kept, because the agent can put one into `PATH`.
+
+**The lease of a command** (built in Task 10): `keepLease` renews with a time limit of 25 s per call, so a call that hangs is over before the next one. SIGINT and SIGTERM go to the command's process group; one that comes before the command starts ends the connector with 130 or 143. When the emulator does not answer, or the lease is lost before the command starts, the emulator is given back, unless the gateway already said that the lease is gone. Without an `adb` the lease gets its 10 minutes back, or is released with `--close`. When the last renewal fails, the exit code stays and one line on stderr says to call `emulator_open` before the next command. The deadline is compared with the clock of the agent's computer.
 
 ## Post-Completion
 *No checkboxes, done by the operator with a separate approval for each step*
