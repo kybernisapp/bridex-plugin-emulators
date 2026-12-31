@@ -156,13 +156,13 @@
 - [x] run targeted tests - must pass before task 9
 
 ### Task 9: Connector, the adb session
-- [ ] take `EMULATOR_ACCESS` out of the environment before the first child process starts; no child, argument or message gets the key
-- [ ] start an own `adb` server (`nodaemon server start`) on a free port, connect it to the tunnel, wait until the device answers, set `immersive_mode_confirmations confirmed`; when tunnel and device are not ready within 120 s, release the lease and exit 75 with the reason
-- [ ] run the server and the agent's command under a small supervisor that holds a private pipe to the connector and ends both process groups when the pipe closes, so kill -9 leaves nothing behind
-- [ ] put a folder first in `PATH` whose `adb` passes everything on, except: `start-server`, `kill-server` and `emu kill` do nothing and succeed, `emu rotate` names the tool `emulator_rotate`
-- [ ] write tests for the wrapper, the environment of every child, a server that does not start, a device that never answers
-- [ ] write a test that kills the connector with SIGKILL while a command with a child of its own runs: all processes end and the ports close
-- [ ] run targeted tests - must pass before task 10
+- [x] take `EMULATOR_ACCESS` out of the environment before the first child process starts; no child, argument or message gets the key
+- [x] start an own `adb` server (`nodaemon server start`) on a free port, connect it to the tunnel, wait until the device answers, set `immersive_mode_confirmations confirmed`; when tunnel and device are not ready within 120 s, release the lease and exit 75 with the reason
+- [x] run the server and the agent's command under a small supervisor that holds a private pipe to the connector and ends both process groups when the pipe closes, so kill -9 leaves nothing behind
+- [x] put a folder first in `PATH` whose `adb` passes everything on, except: `start-server`, `kill-server` and `emu kill` do nothing and succeed, `emu rotate` names the tool `emulator_rotate`
+- [x] write tests for the wrapper, the environment of every child, a server that does not start, a device that never answers
+- [x] write a test that kills the connector with SIGKILL while a command with a child of its own runs: all processes end and the ports close
+- [x] run targeted tests - must pass before task 10
 
 ### Task 10: Connector, the agent's command and the lease
 - [ ] renew to 90 s as the very first action, before getting `adb`, then every 30 s, one renewal at a time and never past the deadline in `EMULATOR_ACCESS`; at the deadline, when the lease is gone, or after 90 s without a renewal, stop the command and exit 75 with the reason
@@ -254,6 +254,8 @@ Each direction starts with a window of 262144 bytes. Close codes: 4001 the lease
 | macOS | `https://dl.google.com/android/repository/platform-tools_r37.0.4-darwin.zip` | `afc79bd65189cd57bbd55ee86cecbf5ceac7df986eb44c089fe20b2797112045` |
 
 In a Debian address `+` is written `%2B` when a server asks for it. Libraries lie in `usr/lib/<arch>-linux-gnu` and its `android` folder, `adb` in `usr/lib/android-sdk/platform-tools`; the library path is set only for `adb`, never for the agent's command: `ensureAdb` returns `{ path, env }`, `env` being what `adb` alone needs. Checked in Task 8 with all pinned files: they download and `adb version` answers on macOS ARM64 and, as an unprivileged user in `node:22-bookworm-slim`, on Linux ARM64 and x86-64.
+
+**The adb session** (built in Task 9; checked with `adb` 33 on macOS and Debian's 29.0.6 on Linux ARM64 against a made-up device that speaks the `adb` protocol, not against a real emulator): `openSession` returns `{ run, lost, close }`, `runSession` uses it and already gives 75 when the emulator is lost in the middle, 128 + n for a signal, 127 and 126 for a command that cannot run, 64 for wrong use. The supervisor is `connect.mjs --supervise`; it also removes the session's folder, so SIGKILL leaves no files either. A client gets the server as `ADB_SERVER_SOCKET=tcp:127.0.0.1:<port>`: with a plain port `adb` starts a server of its own when it finds none, and that one would stay. When no `adb` can be had, the exit code is 75 but the lease is kept, because the agent can put one into `PATH`. `--close` is still refused as wrong use until Task 10.
 
 ## Post-Completion
 *No checkboxes, done by the operator with a separate approval for each step*

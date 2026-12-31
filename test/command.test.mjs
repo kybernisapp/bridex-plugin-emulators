@@ -204,8 +204,8 @@ describe("a connector that is not the right one", () => {
   });
 });
 
-test("the stub of the connector says one line and fails", async (t) => {
+test("the connector without its access data says one line and fails", async (t) => {
   const { run } = await setup(t);
   const result = await run(`node '${new URL("../connect.mjs", import.meta.url).pathname}'`);
-  assert.deepEqual([result.code, result.stdout, result.stderr.trim().split("\n").length], [1, "", 1]);
+  assert.deepEqual([result.code, result.stdout, result.stderr.trim().split("\n").length], [64, "", 1]);
 });

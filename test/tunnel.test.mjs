@@ -419,7 +419,7 @@ describe("the file", () => {
     const link = join(dir, "link.mjs");
     symlinkSync(FILE, link);
     const run = (...args) => spawnSync(process.execPath, args, { encoding: "utf8" });
-    for (const file of [FILE, link]) assert.match(run(file).stderr, /connector is not part/);
+    for (const file of [FILE, link]) assert.match(run(file).stderr, /^emulator: Usage: /);
     const imported = run("--input-type=module", "-e", `await import(${JSON.stringify(FILE)})`);
     assert.deepEqual([imported.status, imported.stderr], [0, ""]);
   });

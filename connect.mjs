@@ -3,12 +3,12 @@
  * its command. The connect command (command.mjs) downloads this one file, so it
  * may import `node:` modules only.
  */
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { accessSync, constants, realpathSync, statSync } from "node:fs";
+import { accessSync, constants as modes, realpathSync, statSync } from "node:fs";
 import { chmod, lstat, mkdir, mkdtemp, readdir, rename, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:net";
-import { homedir } from "node:os";
+import { constants, homedir, tmpdir } from "node:os";
 import { basename, delimiter, isAbsolute, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -414,7 +414,7 @@ function inPath(name, env) {
   const files = (env.PATH ?? "").split(delimiter).filter(isAbsolute).map((dir) => join(dir, name));
   return files.filter((file) => {
     try {
-      accessSync(file, constants.X_OK);
+      accessSync(file, modes.X_OK);
       return statSync(file).isFile();
     } catch {
       return false;
@@ -543,20 +543,379 @@ export async function ensureAdb({
   }
 }
 
-// -- the session ------------------------------------------------------------
+// -- the supervisor ---------------------------------------------------------
 
-const NOT_YET = "The emulator connector is not part of this version of the plugin yet.";
+const SUPERVISE = "--supervise";
+/** A process group gets this long to end by itself, then it is killed. */
+const GRACE_MS = 2_000;
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
-/** Run the agent's command with its emulator; gives the exit code. */
-export async function runSession() {
-  throw new Error(NOT_YET);
+/** @returns {boolean} false when the group has no process any more */
+function signalGroup(pid, signal) {
+  try {
+    process.kill(-pid, signal);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function endGroup(pid) {
+  for (const signal of ["SIGTERM", "SIGKILL"]) {
+    if (!signalGroup(pid, signal)) return;
+    for (const end = Date.now() + GRACE_MS; Date.now() < end; await sleep(20)) if (!signalGroup(pid, 0)) return;
+  }
+}
+
+/**
+ * The other process of the connector. It starts the programs, each in a process
+ * group of its own, and holds a private pipe to the connector. When the pipe
+ * closes, for whatever reason, it ends the groups, the last one first, and
+ * removes the session's folder: so a connector that was killed leaves nothing.
+ */
+function supervise() {
+  /** The first process of every group that may still have one, in the order of their start. */
+  const groups = new Set();
+  let folder;
+  let ending = false;
+
+  const tell = (message) => {
+    if (process.connected) process.send(message, () => {}); // the connector may go at any time
+  };
+  const end = async () => {
+    if (ending) return;
+    ending = true;
+    for (const pid of [...groups].reverse()) await endGroup(pid);
+    if (folder) await rm(folder, { recursive: true, force: true }).catch(() => {});
+    process.exit();
+  };
+
+  process.on("message", ({ id, file, args, env, quiet, ...rest }) => {
+    if (ending) return;
+    if (rest.folder) return void (folder = rest.folder);
+    const child = spawn(file, args, { env, detached: true, stdio: quiet ? "ignore" : "inherit" });
+    if (child.pid) {
+      groups.add(child.pid);
+      tell({ id, pid: child.pid });
+    }
+    child.on("error", ({ code }) => tell({ id, end: { error: code ?? "UNKNOWN" } }));
+    child.on("exit", (code, signal) => {
+      if (!signalGroup(child.pid, 0)) groups.delete(child.pid); // the number may be used again
+      tell({ id, end: { code, signal } });
+    });
+  });
+  process.on("disconnect", end);
+  for (const signal of ["SIGHUP", "SIGINT", "SIGTERM"]) process.on(signal, end);
+  if (!process.connected) end();
+}
+
+/**
+ * Start the supervisor.
+ * @param {{ env: NodeJS.ProcessEnv, folder: string }} options `folder` is removed at the end
+ * @returns {{
+ *   run(program: { file: string, args: string[], env: NodeJS.ProcessEnv, quiet?: boolean }): Promise<{ code?: number | null, signal?: string | null, error?: string }>,
+ *   close(): Promise<void>,
+ * }} `run` gives how the program ended and never rejects
+ */
+function startSupervisor({ env, folder }) {
+  // a group of its own: a signal to the connector's whole group must not reach it
+  const child = spawn(process.execPath, [fileURLToPath(import.meta.url), SUPERVISE], {
+    env,
+    detached: true,
+    stdio: ["inherit", "inherit", "inherit", "ipc"],
+  });
+  const pids = new Map();
+  const waiting = new Map();
+  let lastId = 0;
+  let gone = false;
+
+  child.on("message", ({ id, pid, end }) => {
+    if (pid) pids.set(id, pid);
+    if (!end) return;
+    waiting.get(id)?.(end);
+    waiting.delete(id);
+  });
+  const closed = new Promise((resolve) => {
+    const over = () => {
+      if (gone) return;
+      gone = true;
+      // it was killed itself: what it started is ended from here
+      for (const id of waiting.keys()) if (pids.has(id)) signalGroup(pids.get(id), "SIGKILL");
+      for (const tell of waiting.values()) tell({ error: "SUPERVISOR" });
+      waiting.clear();
+      resolve();
+    };
+    child.on("exit", over);
+    child.on("error", over);
+  });
+  const send = (message) => {
+    if (child.connected) child.send(message, () => {});
+  };
+  send({ folder });
+
+  return {
+    run: (program) =>
+      new Promise((resolve) => {
+        if (gone) return resolve({ error: "SUPERVISOR" });
+        waiting.set(++lastId, resolve);
+        send({ id: lastId, ...program });
+      }),
+    async close() {
+      if (child.connected) child.disconnect();
+      await closed;
+    },
+  };
+}
+
+// -- the adb session --------------------------------------------------------
+
+export const SESSION_TIMES = {
+  /** until the tunnel is open and the device answers */
+  readyMs: 120_000,
+  /** one question to the `adb` server or the device */
+  probeMs: 15_000,
+  /** between two questions */
+  pauseMs: 300,
+};
+
+/** Variables that would lead an `adb` past this session. */
+const ADB_VARIABLES = ["ADB_SERVER_SOCKET", "ANDROID_ADB_SERVER_ADDRESS", "ANDROID_ADB_SERVER_PORT", "ANDROID_SERIAL"];
+const quote = (value) => `'${String(value).replaceAll("'", `'\\''`)}'`;
+
+/**
+ * The `adb` of the agent's command, for any POSIX sh. The server's address is
+ * given as a number, because with "localhost" or a bare port `adb` starts a
+ * server of its own when it finds none, and that one would outlive the session.
+ */
+const wrapper = ({ adb, socket }) => `#!/bin/sh
+_bx_skip= _bx_word= _bx_next=
+for _bx_arg do
+  if [ -n "$_bx_skip" ]; then _bx_skip=; continue; fi
+  if [ -n "$_bx_word" ]; then _bx_next=$_bx_arg; break; fi
+  case $_bx_arg in
+    -s|-t|-H|-P|-L|--one-device) _bx_skip=1 ;;
+    -*) ;;
+    *) _bx_word=$_bx_arg ;;
+  esac
+done
+case "$_bx_word $_bx_next" in
+  "start-server "*|"kill-server "*|"emu kill") exit 0 ;;
+  "emu rotate") echo "adb emu rotate does not work here: call the tool emulator_rotate between two commands." >&2; exit 1 ;;
+esac
+${Object.entries({ ...adb.env, ADB_SERVER_SOCKET: socket }).map(([name, value]) => `export ${name}=${quote(value)}\n`).join("")}exec ${quote(adb.path)} "$@"
+`;
+
+async function freePort() {
+  const server = createServer();
+  await new Promise((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", resolve);
+  });
+  const { port } = server.address();
+  await new Promise((resolve) => server.close(resolve));
+  return port;
+}
+
+/** The emulator was not reached or was lost; the message is for the agent. */
+class NoEmulator extends Error {}
+
+/**
+ * An `adb` server of its own that reaches the leased emulator and nothing else.
+ *
+ * @param {object} options
+ * @param {{ url: string, lease: string, key: string }} options.access
+ * @param {{ path: string, env: Record<string, string> }} options.adb from `ensureAdb`
+ * @param {NodeJS.ProcessEnv} options.env for all programs; without the key
+ * @param {typeof SYSTEM_CLOCK} [options.clock]
+ * @param {Partial<typeof SESSION_TIMES>} [options.times]
+ * @param {Partial<typeof TUNNEL_TIMES>} [options.tunnelTimes]
+ * @returns {Promise<{
+ *   run(file: string, args: string[]): Promise<{ code?: number | null, signal?: string | null, error?: string }>,
+ *   lost: Promise<string>,
+ *   close(): Promise<void>,
+ * }>} `lost`: why the emulator is out of reach from now on. Rejects with
+ *   `NoEmulator` when the device was not ready in time; then nothing is left.
+ */
+export async function openSession({ access, adb, env, clock = SYSTEM_CLOCK, times = {}, tunnelTimes }) {
+  const { readyMs, probeMs, pauseMs } = { ...SESSION_TIMES, ...times };
+  const plain = { ...env };
+  for (const name of ADB_VARIABLES) delete plain[name];
+
+  const undo = [];
+  const close = async () => {
+    for (const step of undo.splice(0).reverse()) await step();
+  };
+  try {
+    const tunnel = await createTunnel({ ...access, clock, times: tunnelTimes });
+    undo.push(() => tunnel.close());
+    const folder = await mkdtemp(join(tmpdir(), "bridex-emulator-"));
+    undo.push(() => rm(folder, { recursive: true, force: true }).catch(() => {}));
+    const port = await freePort();
+    const serial = `127.0.0.1:${tunnel.port}`;
+    const socket = `tcp:127.0.0.1:${port}`;
+    await writeFile(join(folder, "adb"), wrapper({ adb, socket }), { mode: 0o700 });
+
+    const supervisor = startSupervisor({ env: plain, folder });
+    undo.push(() => supervisor.close());
+    const server = supervisor.run({
+      file: adb.path,
+      args: ["-P", String(port), "nodaemon", "server", "start"],
+      // it must not look for other emulators and devices around it
+      env: { ...plain, ...adb.env, ADB_LOCAL_TRANSPORT_MAX_PORT: "5553", ADB_MDNS_AUTO_CONNECT: "0" },
+      quiet: true,
+    });
+
+    let serverUp = false;
+    const lost = Promise.race([
+      tunnel.ended.then(({ message }) => message),
+      server.then(({ code, signal, error }) => {
+        const how = error ?? signal ?? `exit code ${code}`;
+        return serverUp ? `The adb server ended (${how}).` : `The adb server did not start (${how}).`;
+      }),
+    ]);
+
+    // -- wait for the device
+
+    const stop = new AbortController();
+    const ask = (...args) =>
+      new Promise((resolve) => {
+        const options = { env: { ...plain, ...adb.env, ADB_SERVER_SOCKET: socket }, timeout: probeMs, killSignal: "SIGKILL", signal: stop.signal };
+        execFile(adb.path, args, options, (error, stdout) => resolve(error ? null : stdout));
+      });
+    const pause = () => new Promise((resolve) => clock.setTimeout(resolve, pauseMs));
+    const prepare = async () => {
+      while (!stop.signal.aborted && (await ask("devices")) === null) await pause();
+      if (stop.signal.aborted) return false;
+      serverUp = true;
+      if (!(await tunnel.ready)) return false;
+      while (!stop.signal.aborted) {
+        await ask("connect", serial);
+        // an old Android does not pass on the exit code, so it says it in words
+        const answer = await ask("-s", serial, "wait-for-device", "shell", "settings put secure immersive_mode_confirmations confirmed && echo bridex-ready");
+        if (answer?.includes("bridex-ready")) return true;
+        await ask("disconnect", serial); // a connection that hangs is never replaced by "connect"
+        await pause();
+      }
+      return false;
+    };
+    let limit;
+    const late = new Promise((resolve) => {
+      limit = clock.setTimeout(() => {
+        const what = serverUp ? "The emulator" : "The adb server";
+        resolve(`${what} did not answer within ${Math.round(readyMs / 1000)} seconds.`);
+      }, readyMs);
+    });
+    const problem = await Promise.race([lost, late, prepare().then((ready) => (ready ? null : lost))]);
+    clock.clearTimeout(limit);
+    stop.abort();
+    if (problem !== null) throw new NoEmulator(problem);
+
+    const commandEnv = {
+      ...plain,
+      PATH: [folder, plain.PATH].filter(Boolean).join(delimiter),
+      ANDROID_SERIAL: serial,
+      ANDROID_ADB_SERVER_PORT: String(port),
+    };
+    return { run: (file, args) => supervisor.run({ file, args, env: commandEnv }), lost, close };
+  } catch (e) {
+    await close();
+    throw e;
+  }
+}
+
+// -- the connector ----------------------------------------------------------
+
+const USAGE = "Usage: EMULATOR_ACCESS=... node connect.mjs -- <command> [arguments]";
+const EXIT_USAGE = 64;
+const EXIT_NO_EMULATOR = 75;
+const RELEASE_MS = 10_000;
+
+/** What the connect command hands over; the error does not repeat it. */
+function readAccess(packed) {
+  try {
+    const { url, lease, key, until } = JSON.parse(Buffer.from(packed, "base64url").toString());
+    if (![url, lease, key, until].every((value) => value && typeof value === "string")) throw new Error();
+    if (!/^https?:$/.test(new URL(url).protocol)) throw new Error();
+    return { url, lease, key, until };
+  } catch {
+    return null;
+  }
+}
+
+/** Give the emulator back. When that fails, the lease ends by its own time. */
+async function release({ url, lease, key }) {
+  try {
+    const answer = await fetch(`${url.replace(/\/+$/, "")}/v1/leases/${encodeURIComponent(lease)}`, {
+      method: "DELETE",
+      headers: { Authorization: `Bearer ${key}` },
+      redirect: "manual",
+      signal: AbortSignal.timeout(RELEASE_MS),
+    });
+    await answer.body?.cancel();
+  } catch {}
+}
+
+/** The exit code as a shell gives it. */
+function exitCode({ code, signal, error }, file) {
+  if (error === "SUPERVISOR") throw new NoEmulator("The process that runs your command was killed.");
+  if (error) {
+    console.error(`emulator: cannot run ${file} (${error})`);
+    return error === "ENOENT" ? 127 : 126;
+  }
+  return signal ? 128 + constants.signals[signal] : code;
+}
+
+/**
+ * Run the agent's command with its emulator; gives the exit code.
+ *
+ * @param {object} [options]
+ * @param {string[]} [options.args]
+ * @param {NodeJS.ProcessEnv} [options.env] `EMULATOR_ACCESS` is taken out of it before anything else happens
+ * @param {Partial<Parameters<typeof ensureAdb>[0]>} [options.adbOptions]
+ * @param {typeof SYSTEM_CLOCK} [options.clock]
+ * @param {Partial<typeof SESSION_TIMES>} [options.times]
+ * @param {Partial<typeof TUNNEL_TIMES>} [options.tunnelTimes]
+ */
+export async function runSession({ args = process.argv.slice(2), env = process.env, adbOptions, clock = SYSTEM_CLOCK, times, tunnelTimes } = {}) {
+  const packed = env.EMULATOR_ACCESS;
+  delete env.EMULATOR_ACCESS;
+  const [dashes, file, ...rest] = args;
+  const access = packed && readAccess(packed);
+  if (!access || dashes !== "--" || !file) {
+    console.error(`emulator: ${access || !packed ? USAGE : "EMULATOR_ACCESS is damaged: copy the command of emulator_open again."}`);
+    return EXIT_USAGE;
+  }
+
+  let session;
+  try {
+    const adb = await ensureAdb({ env, clock, ...adbOptions });
+    session = await openSession({ access, adb, env, clock, times, tunnelTimes });
+  } catch (e) {
+    // without an adb of its own the agent can help itself, and needs the emulator for that
+    if (e instanceof NoEmulator) await release(access);
+    console.error(`emulator: ${e.message}`);
+    return EXIT_NO_EMULATOR;
+  }
+  try {
+    const lost = session.lost.then((message) => {
+      throw new NoEmulator(message);
+    });
+    return exitCode(await Promise.race([session.run(file, rest), lost]), file);
+  } catch (e) {
+    if (!(e instanceof NoEmulator)) throw e;
+    console.error(`emulator: ${e.message}`);
+    return EXIT_NO_EMULATOR;
+  } finally {
+    await session.close();
+  }
 }
 
 async function main() {
+  if (process.argv[2] === SUPERVISE) return supervise();
   try {
     process.exitCode = await runSession();
   } catch (e) {
-    console.error(e.message);
+    console.error(`emulator: ${e.message}`);
     process.exitCode = 1;
   }
 }
