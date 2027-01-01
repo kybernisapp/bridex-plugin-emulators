@@ -1,6 +1,6 @@
 {
   "name": "bridex-plugin-emulators",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Android emulators from a shared Simlock pool for Bridex agents",
   "private": true,
   "type": "module",

@@ -2,7 +2,7 @@
 # kind stays "integration": the plugin keeps the pool's token in the server
 # process, follows jobs and wakes agents, which a "tool" plugin cannot do.
 name: emulators
-version: 0.1.0
+version: 0.1.1
 kind: integration
 description: Android emulators for agents from a shared pool. An agent takes an emulator, works with it through plain adb and gives it back.
 entry: index.mjs
