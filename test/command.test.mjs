@@ -70,6 +70,11 @@ describe("the connect command", () => {
     assert.ok(command.endsWith(" -- bash check.sh"), command);
   });
 
+  test("deletes nothing: the safety checks of some agents refuse such a command", () => {
+    const command = connectCommand({ sourceUrl: "https://example.com/connect.mjs", sha256: sha(""), access: ACCESS });
+    assert.doesNotMatch(command, /\b(rm|unlink|unlinkSync|rmSync|rmdir)\b/);
+  });
+
   test("the first run downloads the connector and starts it", async (t) => {
     const { run, started, files, cache, file } = await setup(t);
     assert.deepEqual(started(await run()), { access: ACCESS, args: ["--", "bash", "check.sh"], umask: process.umask() });
@@ -189,6 +194,17 @@ describe("a connector that is not the right one", () => {
     const { run, stopped, files, cache } = await setup(t);
     files.status = 404;
     stopped(await run(), /cannot download the connector/);
+    assert.deepEqual(readdirSync(cache), []);
+  });
+
+  test("a cache that cannot be written", async (t) => {
+    if (process.getuid() === 0) return t.skip("root may write everywhere");
+    const { run, stopped, cache, root } = await setup(t);
+    const bin = join(root, "bin");
+    mkdirSync(bin);
+    // the folder passes the first check, as on a full or read-only disk
+    writeFileSync(join(bin, "chmod"), `#!/bin/sh\nexec /bin/chmod 500 "$2"\n`, { mode: 0o755 });
+    stopped(await run(undefined, { env: { PATH: `${bin}:${process.env.PATH}` } }), /cannot write to /);
     assert.deepEqual(readdirSync(cache), []);
   });
 
