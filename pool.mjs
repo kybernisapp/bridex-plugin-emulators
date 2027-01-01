@@ -759,6 +759,8 @@ export function createPool({ ctx, gateway, clock = systemClock, shutdown }) {
 
   async function explained({ android }, { code, message }) {
     if (code === "REQUESTER_ALREADY_LEASED") return `${message} Other agents use them now. Try again in a few minutes.`;
+    // the text of this code is about a lease, and here none was given out
+    if (code === "WORKER_UNREACHABLE") return "The computer that prepared your emulator stopped answering, so you did not get it. Another computer of the pool may have one: call emulator_open again.";
     if (code !== "RUNTIME_MISSING") return message;
     const { versions } = await gateway.catalog({ signal: shutdown }).catch(() => ({ versions: [] }));
     return versions.length ? `The emulator pool has no Android ${android}. It has: ${versions.join(", ")}.` : message;

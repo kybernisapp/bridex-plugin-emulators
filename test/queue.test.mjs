@@ -275,6 +275,7 @@ describe("a busy pool", () => {
 describe("a request that ends without an emulator", () => {
   const endings = {
     "it failed": [(gateway, id) => gateway.failRequest(id, "PROVISION_FAILED", "secret text"), /could not prepare the emulator/],
+    "its computer went away": [(gateway, id) => gateway.failRequest(id, "WORKER_UNREACHABLE", "secret text"), /computer that prepared your emulator stopped answering, so you did not get it\. Another computer/],
     "someone else cancelled it": [(gateway, id) => gateway.cancelRequest(id), /cancelled the request/],
     "the gateway does not know it": [
       (gateway, id) => {
