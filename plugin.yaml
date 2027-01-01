@@ -1,0 +1,23 @@
+# emulators: Android emulators from a shared Simlock pool for Bridex agents.
+# kind stays "integration": the plugin keeps the pool's token in the server
+# process, follows jobs and wakes agents, which a "tool" plugin cannot do.
+name: emulators
+version: 0.1.0
+kind: integration
+description: Android emulators for agents from a shared pool. An agent takes an emulator, works with it through plain adb and gives it back.
+entry: index.mjs
+config_schema:
+  type: object
+  required: [url, token]
+  properties:
+    url:
+      type: string
+      title: Address of the pool
+      placeholder: https://pool.example.com
+      description: The https address of the Simlock gateway
+    token:
+      type: string
+      title: Token of the pool
+      secret: true
+      placeholder: ${EMULATORS_TOKEN}
+      description: An agent token of the Simlock gateway. It stays in the plugin, agents never see it
